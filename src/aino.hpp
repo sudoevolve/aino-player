@@ -1,8 +1,8 @@
-﻿// =============================================================================
+// =============================================================================
 //  aino.hpp — 单头文件 C++17 桌面 UI 库
 //
 //  立即模式 API：应用持有状态，Stack 负责顺序布局，Theme 提供语义颜色。
-//  几何图形在 CPU 缓冲内光栅化；文字使用 GDI、FreeType/X11 或 CoreText。
+//  几何图形在 CPU 缓冲内光栅化；文字使用 DirectWrite/GDI、FreeType/X11 或 CoreText。
 //  当前分支采用 macOS 风格，背景材质以模糊近似。
 //
 //  用法：仅在一个编译单元定义 AINO_IMPLEMENTATION，其余编译单元直接包含。
@@ -204,8 +204,7 @@ struct Rect {
     Rect inset(float dx, float dy) const { return Rect(x + dx, y + dy, w - 2 * dx, h - 2 * dy); }
     // 向外扩张，等价于 inset(-d)。
     Rect outset(float d) const { return Rect(x - d, y - d, w + 2 * d, h + 2 * d); }
-    // 交集。完全不相交时返回宽高都为 0 的矩形（empty() 为真）。
-    // 裁剪区的交叠、以及"这个控件还剩多少可见"都靠它。
+    // 交集；不重叠的维度归零，结果满足 empty()。
     Rect intersect(const Rect& o) const {
         const float x0 = x > o.x ? x : o.x;
         const float y0 = y > o.y ? y : o.y;
@@ -226,7 +225,6 @@ struct Rect {
     Rect cut_right(float amount) { w -= amount; return Rect(x + w, y, amount, h); }
     Rect cut_top(float amount) { Rect r(x, y, w, amount); y += amount; h -= amount; return r; }
     Rect cut_bottom(float amount) { h -= amount; return Rect(x, y + h, w, amount); }
-    // 水平 / 垂直内边距后的可用区
 };
 
 enum class Align  { Left, Center, Right };
@@ -1333,6 +1331,7 @@ int system_icon_worker_entry(int argc, char** argv);
 #  include <windows.h>
 #  include <windowsx.h>
 #  include <wincodec.h>
+#  include <dwrite_2.h>
 #elif defined(AINO_PLATFORM_X11)
 #  include <X11/Xlib.h>
 #  include <X11/Xutil.h>
@@ -1395,12 +1394,7 @@ extern char** environ;
 #  include <time.h>
 #endif
 
-#include <cmath>
-#include <cstring>
-#include <cstdio>
-#include <cstdlib>
 #include <cstdarg>
-#include <algorithm>
 #include <chrono>
 #include <list>
 #include <limits>
@@ -1561,14 +1555,9 @@ inline size_t utf8_byte_offset(const std::string& s, int idx) {
 // -----------------------------------------------------------------------------
 //  从字体文件里读家族名（sfnt 的 `name` 表）
 // -----------------------------------------------------------------------------
-// WindowConfig::font_path 只给了文件路径，可 GDI / CoreText 都要**家族名**
-// 才能选字体。三个平台各查一遍太脏，而且 Windows 的 GetFontResourceInfoW
-// 只有 MSVC 的头文件里有声明，mingw 直接编不过。
-//
-// `name` 表是 TrueType / OpenType 的公共部分（.ttf 和 .otf 结构一致），
-// 自己解三十行就够，还跨平台。要的是 nameID=1（家族名），退而求其次 4
-// （全名）；字符串优先取 platformID=3（Windows / UTF-16BE），没有再取
-// platformID=1（Mac Roman，当 Latin-1 处理）。
+// 共用 sfnt 解析，避免依赖平台特有的字体信息接口。
+// 优先 nameID=1（家族名），退回 4（全名）；编码优先 UTF-16BE，
+// 再取 Mac Roman（按 Latin-1 处理）。
 inline std::string font_family_from_file(const std::string& path) {
 #ifdef AINO_PLATFORM_WINDOWS
     const int path_units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0);
@@ -2541,9 +2530,7 @@ inline float rrect_sdf(float px, float py, const Rect& r, float rad) {
     return std::sqrt(mx * mx + my * my) + std::min(std::max(qx, qy), 0.0f) - rr;
 }
 
-// 内阴影：沿内边缘向里衰减的一圈暗带。
-// macOS 的输入框、复选框、表格底都是"凹"下去的 —— 靠的就是这种内阴影，
-// 只描一圈边框是画不出凹陷感的（那只会像 Web 的 input）。
+// 内阴影沿圆角矩形内边缘向里衰减，用于控件的凹面效果。
 inline void raster_rrect_inner(Canvas& cv, const Rect& r, float rad, float blur,
                                const Color& c, float dy) {
     if (c.a == 0 || blur <= 0.01f) return;
@@ -2581,8 +2568,7 @@ inline void raster_rrect_inner(Canvas& cv, const Rect& r, float rad, float blur,
 
 // 阴影轮廓边界的覆盖率为 50%；blur 对应高斯 σ = blur/2。使用 logistic 查表近似累积分布，避免逐像素 exp。
 //
-// 查表放在函数外的 MAGIC STATIC 里：C++11 起它的初始化是线程安全的。
-// 早先用手工 `init` 标志，两个线程（画廊的素材窗口就走这条路）同时首次调用会竞争。
+// 函数局部静态对象保证跨线程首次调用时安全初始化。
 struct ShadowCurve {
     float tab[65];
     ShadowCurve() {
@@ -2610,20 +2596,9 @@ inline float shadow_cov(float u) {
 // -----------------------------------------------------------------------------
 //  投影掩膜缓存
 //
-//  掩膜里每个像素只取决于三件事：矩形在包围盒内的**亚像素相位**、矩形宽高、
-//  圆角与模糊半径。与颜色、与屏幕位置都无关（距离场是平移不变的）。所以一个
-//  弹窗的掩膜从第二帧起可以整块复用 —— 挡住的是逐像素的 sqrt。
-//
-//  为什么值得做：level2 投影（dialog/sheet/drawer 用 blur 90）在 480×300 上
-//  实测 3.92 ms/帧，是整帧最大单项；而它每帧的形状一个像素都没变。
-//
-//  为什么不存 8 位：软阴影的 alpha 跨度只有 0..≈1，8 位量化在渐变段会让整块
-//  阴影出现台阶（马赫带）。16 位把误差压到输出端 1 LSB 以内，实测与直接计算
-//  的逐像素最大差 ≤1。
-//
-//  内存：按 16 位存。480×300 / blur90 的掩膜是 723×543×2 ≈ 785 KiB。
-//  单块超过 kMaskCap 就退回逐像素直算（整窗尺寸的投影属于罕见路径，不值得为它
-//  常驻几 MB）；总量超过 kBudget 按最久未用淘汰。
+//  按亚像素相位、矩形尺寸、圆角和模糊半径缓存，颜色与整像素平移不影响掩膜。
+//  16 位覆盖率减少软阴影渐变的量化台阶；单块超预算时直接计算，
+//  总量超预算时淘汰最久未用的掩膜。
 // -----------------------------------------------------------------------------
 struct ShadowMask {
     int w = 0, h = 0;
@@ -2647,12 +2622,12 @@ struct ShadowCache {
 };
 
 inline ShadowCache& shadow_cache() {
-    // 每个渲染线程一份：画廊的素材窗口在独立线程里画自己的帧。
+    // 线程独占缓存，渲染期间无需加锁。
     static thread_local ShadowCache c;
     return c;
 }
 
-// 直算路径：掩膜太大不进缓存时走这里（原实现，逐像素求距离场）。
+// 掩膜超预算时逐像素计算距离场。
 inline void raster_shadow_direct(Canvas& cv, const Rect& s, float rad, float blur, const Color& c) {
     const float inv_blur = 1.0f / blur;
     // 拖尾截断到 ±1.35·blur：该处覆盖率为 1%，肉眼不可见。
@@ -2701,8 +2676,7 @@ inline void raster_shadow(Canvas& cv, const Rect& r, float rad, float blur, cons
     }
 
     if (!hit) {
-        // 腾位置：先按最久未用淘汰，再插入。插入前就把这块算出来 —— 算的时候
-        // 不持任何锁，也不看画布。
+        // 插入前按最久未用顺序腾出缓存空间。
         size_t used = 0;
         for (const ShadowMask& m : cache.slots) used += m.a.size() * sizeof(uint16_t);
         while (!cache.slots.empty() && (cache.slots.size() >= ShadowCache::kSlots
@@ -3038,11 +3012,6 @@ inline std::string from_wide(const std::wstring& s) {
 }
 
 inline std::string default_ui_font_family() {
-    // 跟随本机的 Windows 消息字体，避免中文长期依赖 Segoe 的隐式回退。
-    NONCLIENTMETRICSW metrics{};
-    metrics.cbSize = sizeof(metrics);
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0) &&
-        metrics.lfMessageFont.lfFaceName[0]) return from_wide(metrics.lfMessageFont.lfFaceName);
     static const char* kCandidates[] = {
         "Segoe UI Variable Text",   // Win11 正文
         "Segoe UI Variable",        // Win11 旧命名
@@ -3064,21 +3033,13 @@ inline std::string default_ui_font_family() {
 
 class GdiTextRenderer : public TextRenderer {
 public:
-    void init(float dpi, const std::string& family, const std::string& mono) override {
-        dpi_ = dpi <= 0.0f ? 1.0f : dpi;
+    void init(float, const std::string& family, const std::string& mono) override {
         family_ = family.empty() ? default_ui_font_family() : family;
         mono_   = mono.empty() ? std::string("Consolas") : mono;
         metric_dc_ = CreateCompatibleDC(nullptr);
         SetBkMode(metric_dc_, TRANSPARENT);
     }
-    // 当前 DC 上"已经设置好"的 GDI 状态。文字是每帧调用最多的图元（一页上百段），
-    // 每段都做 SelectObject + SetBkMode + SetTextColor 再逐个还原，光这 6 次
-    // 往返就占掉每段 30µs 里的一大半 —— 而相邻两段文字 90% 概率用同一个字体
-    // 和同一种颜色。记住上次设过什么，相同就跳过。
-    //
-    // 不还原是有意的：这个 DC 是后备缓冲的内部 DC，Canvas 的图形全是纯内存
-    // 光栅（不碰 GDI 状态），所以留给下一段文字复用是安全的。换了 DC（resize
-    // 重建 DIB）就整体失效重设。
+    // 后备缓冲 DC 的状态跨文字调用复用；CPU 图元不修改它，DC 重建时缓存失效。
     HDC      cur_dc_ = nullptr;
     HFONT    cur_font_ = nullptr;
     COLORREF cur_color_ = 0xFFFFFFFF;
@@ -3124,8 +3085,7 @@ public:
     }
     float measure_impl(const std::string& utf8, float size, int weight, bool mono) {
         if (utf8.empty()) return 0.0f;
-        // 同一帧里同一段文字会被反复测量（居中/右对齐/省略号试排），跨帧更是
-        // 完全重复。缓存掉这次 GDI 往返，命中率接近 100%。
+        // 对齐和省略号试排会重复测量，缓存结果以减少 GDI 调用。
         const uint64_t fk = font_key(size, weight, 0, mono);
         const uint64_t h = hash_key(fk, utf8);
         auto it = measure_cache_.find(h);
@@ -3198,23 +3158,17 @@ public:
         to_wide_into(utf8, w);
         const int tx = int(std::floor(x + 0.5f)), ty = int(std::floor(y_top + 0.5f));
         if (clip.w >= 0.0f) {
-            // ETO_CLIPPED 让 GDI 自己裁 —— 省掉 SaveDC/IntersectClipRect/RestoreDC
-            // 三次 DC 往返（文字是每帧调用最多的图元，这三次很有感）。
+            // ETO_CLIPPED 无需保存和恢复 DC 裁剪状态。
             RECT rc{ int(std::floor(clip.x)), int(std::floor(clip.y)),
                      int(std::ceil(clip.right())), int(std::ceil(clip.bottom())) };
             ExtTextOutW(dc, tx, ty, ETO_CLIPPED, &rc, w.c_str(), UINT(w.size()), nullptr);
         } else {
             ExtTextOutW(dc, tx, ty, 0, nullptr, w.c_str(), UINT(w.size()), nullptr);
         }
-        // 状态刻意留着给下一段文字复用（见 cur_* 的注释）。
     }
 
-    // 旋转文字：GDI 用 lfEscapement 原生旋转（比"画到位图再采样"干净得多，
-    // 边缘仍是灰度 AA，不会糊）。
-    //   · 角度取负：屏幕 y 向下，而 lfEscapement 以 y 向上的逆时针为正，
-    //     要让"顺时针为正"成立就得取反；
-    //   · ExtTextOut 的参考点是**行盒左上角**，且该点在文字坐标系里定义，
-    //     所以先把中心沿旋转后的 x/y 轴各退半宽半高，得到那个角。
+    // lfEscapement 以逆时针为正，与屏幕旋转角度相反。
+    // ExtTextOut 使用行盒左上角，需将中心沿旋转后的坐标轴退半宽、半高。
     void draw_rot(Canvas& cv, const std::string& utf8, float cx, float cy,
                   float size, int weight, const Color& c, const Rect& clip, float degrees) override {
         if (utf8.empty() || c.a == 0) return;
@@ -3233,8 +3187,7 @@ public:
         HGDIOBJ old_font = SelectObject(dc, font(size, weight, esc10));
         int old_mode = SetBkMode(dc, TRANSPARENT);
         COLORREF old_color = SetTextColor(dc, RGB(c.r, c.g, c.b));
-        // 旋转路径仍然完整还原：它用的是带 escapement 的临时字体，而且调用稀疏，
-        // 缓存收益为零、还把"当前状态"搞脏（这里必须让缓存作废）。
+        // 旋转路径单独恢复 DC 状态，并使普通文字的状态缓存失效。
         cur_dc_ = dc; invalidate_dc_state();
 
         std::wstring& ws = wide_scratch();
@@ -3345,11 +3298,7 @@ private:
         HFONT hf = CreateFontW(-px, 0, esc10, esc10, weight < 0 ? FW_NORMAL : weight,
                                FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               // 灰度 AA，不是 ClearType。试过 CLEARTYPE_QUALITY：
-                               // 在这条"画进 32bpp DIB 再 BitBlt"的路径上，GDI 给出的
-                               // 次像素边纹过重 —— 实测 21px 中文的最大通道差 174、
-                               // 8.7% 的像素带明显橙蓝彩边，比系统的 ClearType 脏得多。
-                               // 纯灰度反而干净。
+                               // GDI 回退使用灰度 AA，避免 DIB 合成中的次像素彩边。
                                ANTIALIASED_QUALITY,
                                mono ? (FIXED_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_DONTCARE),
                                to_wide(mono ? mono_ : family_).c_str());
@@ -3361,11 +3310,426 @@ private:
     HBITMAP mask_bitmap_ = nullptr;
     uint8_t* mask_pixels_ = nullptr;
     int mask_w_ = 0, mask_h_ = 0;
-    float dpi_ = 1.0f;
     std::string family_, mono_;
     std::unordered_map<uint64_t, HFONT> fonts_;
     std::unordered_map<uint64_t, std::pair<std::string, float>> measure_cache_;
     std::unordered_map<uint64_t, float> lh_cache_;
+};
+// DirectWrite 只负责文字排版和软件位图栅格化，不创建 D2D/GPU 设备。
+// 动态加载系统 DLL，保持单头文件用户原有的链接命令；不可用时整条路径回退 GDI。
+template<class T> inline std::shared_ptr<T> dwrite_owned(T* object) {
+    return std::shared_ptr<T>(object, [](T* p) { if (p) p->Release(); });
+}
+
+// 私有字体集合的 loader 随渲染器存活，枚举器由 DirectWrite 以 COM 引用持有。
+// AddFontResourceEx 的 FR_PRIVATE 注册对 DirectWrite 的系统集合不可见。
+class DwriteFontLoader : public IDWriteFontCollectionLoader {
+    class Enumerator : public IDWriteFontFileEnumerator {
+        std::atomic<ULONG> refs_{1};
+        std::shared_ptr<IDWriteFontFile> file_;
+        bool visited_ = false;
+        bool current_ = false;
+    public:
+        explicit Enumerator(std::shared_ptr<IDWriteFontFile> file) : file_(std::move(file)) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWriteFontFileEnumerator)) return E_NOINTERFACE;
+            *out = static_cast<IDWriteFontFileEnumerator*>(this); AddRef(); return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+        ULONG STDMETHODCALLTYPE Release() override { ULONG n = --refs_; if (!n) delete this; return n; }
+        HRESULT STDMETHODCALLTYPE MoveNext(BOOL* current) override {
+            if (!current) return E_POINTER;
+            current_ = !visited_; *current = current_; visited_ = true; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetCurrentFontFile(IDWriteFontFile** file) override {
+            if (!file) return E_POINTER;
+            *file = current_ ? file_.get() : nullptr;
+            if (!*file) return E_FAIL;
+            (*file)->AddRef(); return S_OK;
+        }
+    };
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWriteFontCollectionLoader)) return E_NOINTERFACE;
+        *out = static_cast<IDWriteFontCollectionLoader*>(this); return S_OK;
+    }
+    // 此对象是渲染器成员；先释放集合并注销，再销毁 loader。
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(IDWriteFactory* factory, const void* key,
+                                                       UINT32 bytes, IDWriteFontFileEnumerator** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!key || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t)
+            || static_cast<const wchar_t*>(key)[bytes / sizeof(wchar_t) - 1]) return E_INVALIDARG;
+        IDWriteFontFile* file = nullptr;
+        const HRESULT hr = factory->CreateFontFileReference(static_cast<const wchar_t*>(key), nullptr, &file);
+        if (FAILED(hr)) return hr;
+        *out = new Enumerator(dwrite_owned(file)); return S_OK;
+    }
+};
+
+class DirectWriteTextRenderer : public GdiTextRenderer {
+    // 每次 Draw 使用栈上 renderer；layout 不持有它，生命周期覆盖同步回调。
+    struct Renderer : IDWriteTextRenderer {
+        IDWriteBitmapRenderTarget* target;
+        IDWriteRenderingParams* params;
+        COLORREF color;
+        Renderer(IDWriteBitmapRenderTarget* t, IDWriteRenderingParams* p, COLORREF c)
+            : target(t), params(p), color(c) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWritePixelSnapping)
+                && iid != __uuidof(IDWriteTextRenderer)) return E_NOINTERFACE;
+            *out = static_cast<IDWriteTextRenderer*>(this); return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+        ULONG STDMETHODCALLTYPE Release() override { return 1; }
+        HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override {
+            *disabled = FALSE; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* matrix) override {
+            return target->GetCurrentTransform(matrix);
+        }
+        HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* value) override {
+            *value = 1; return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
+            const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override {
+            return target->DrawGlyphRun(x, y, mode, run, params, color, nullptr);
+        }
+        HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override {
+            return E_NOTIMPL;
+        }
+    };
+    struct Format {
+        std::shared_ptr<IDWriteTextFormat> value;
+        float height = 0, baseline = 0;
+    };
+    struct Layout {
+        std::string text;
+        uint64_t format_key = 0;
+        std::shared_ptr<IDWriteTextLayout> value;
+    };
+    HMODULE module_ = nullptr;
+    std::shared_ptr<IDWriteFactory> factory_;
+    std::shared_ptr<IDWriteGdiInterop> interop_;
+    std::shared_ptr<IDWriteRenderingParams> params_;
+    std::shared_ptr<IDWriteFontFallback> fallback_;
+    std::shared_ptr<IDWriteBitmapRenderTarget> target_;
+    std::shared_ptr<IDWriteFontCollection> collection_;
+    DwriteFontLoader loader_;
+    bool loader_registered_ = false;
+    std::string path_;
+    std::wstring family_, mono_, locale_;
+    std::unordered_map<uint64_t, Format> formats_;
+    std::unordered_map<uint64_t, Layout> layouts_;
+    size_t layout_bytes_ = 0;
+    int target_w_ = 0, target_h_ = 0;
+
+    void set_fallback(IDWriteTextLayout* value) {
+        IDWriteTextLayout2* advanced = nullptr;
+        if (fallback_ && SUCCEEDED(value->QueryInterface(__uuidof(IDWriteTextLayout2), reinterpret_cast<void**>(&advanced)))) {
+            advanced->SetFontFallback(fallback_.get()); advanced->Release();
+        }
+    }
+
+    static uint64_t format_key(float size, int weight, bool mono) {
+        // 保存实际物理字号，125%/150% 下保留小数，不再取整到像素。
+        uint32_t bits = 0;
+        std::memcpy(&bits, &size, sizeof(bits));
+        return (uint64_t(bits) << 32) | uint32_t(clampi(weight < 0 ? 400 : weight, 100, 900))
+            | (mono ? 0x10000u : 0u);
+    }
+    Format format(float size, int weight, bool mono) {
+        if (!factory_ || !std::isfinite(size) || size <= 0) return {};
+        const uint64_t key = format_key(size, weight, mono);
+        auto found = formats_.find(key);
+        if (found != formats_.end()) return found->second;
+        IDWriteTextFormat* raw = nullptr;
+        // 等宽字体仍来自系统集合，私有正文集合不应替换 Consolas。
+        if (FAILED(factory_->CreateTextFormat((mono ? mono_ : family_).c_str(), mono ? nullptr : collection_.get(),
+            DWRITE_FONT_WEIGHT(clampi(weight < 0 ? 400 : weight, 100, 900)), DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, locale_.c_str(), &raw))) return {};
+        Format result;
+        result.value = dwrite_owned(raw);
+        raw->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        IDWriteTextLayout* sample = nullptr;
+        if (FAILED(factory_->CreateTextLayout(L"Hg中文", 4, raw, 1000000, 1000000, &sample))) return {};
+        const auto owned_sample = dwrite_owned(sample);
+        set_fallback(sample);
+        DWRITE_LINE_METRICS line{};
+        UINT32 count = 0;
+        if (FAILED(sample->GetLineMetrics(&line, 1, &count)) || !count) return {};
+        result.height = line.height; result.baseline = line.baseline;
+        // 中英文共用稳定行盒和基线，实际字符串的回退字形不改变控件垂直对齐。
+        if (FAILED(raw->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line.height, line.baseline))) return {};
+        if (formats_.size() >= 128) formats_.erase(formats_.begin());
+        formats_[key] = result;
+        return result;
+    }
+    std::shared_ptr<IDWriteTextLayout> layout(const std::string& text, float size, int weight, bool mono) {
+        if (!factory_ || text.empty() || text.size() > size_t(0x7fffffff)) return {};
+        const uint64_t fk = format_key(size, weight, mono);
+        uint64_t key = 1469598103934665603ull ^ fk;
+        for (uint8_t ch : text) { key ^= ch; key *= 1099511628211ull; }
+        auto found = layouts_.find(key);
+        if (found != layouts_.end() && found->second.format_key == fk && found->second.text == text)
+            return found->second.value;
+        const Format fmt = format(size, weight, mono);
+        if (!fmt.value) return {};
+        const std::wstring wide = to_wide(text);
+        IDWriteTextLayout* raw = nullptr;
+        if (FAILED(factory_->CreateTextLayout(wide.data(), UINT32(wide.size()), fmt.value.get(),
+            1000000, 1000000, &raw))) return {};
+        auto value = dwrite_owned(raw);
+        set_fallback(raw);
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(raw->GetMetrics(&metrics))) return {};
+        // overhang 相对 layout 的边界计算，收紧到实测行盒，避免百万像素布局框
+        // 掩盖末尾字形的伸出量；NO_WRAP 保证这里只收紧边界，不改变折行。
+        raw->SetMaxWidth(std::max(1.f, metrics.widthIncludingTrailingWhitespace));
+        raw->SetMaxHeight(std::max(1.f, metrics.height));
+        if (text.size() <= 4096) {
+            // 限制缓存的条目数和 UTF-8 总量；编辑中的长文不会无限保留旧 layout。
+            while (!layouts_.empty() && (layouts_.size() >= 512 || layout_bytes_ + text.size() > 128 * 1024)) {
+                auto old = layouts_.begin(); layout_bytes_ -= old->second.text.size(); layouts_.erase(old);
+            }
+            found = layouts_.find(key);
+            if (found != layouts_.end()) { layout_bytes_ -= found->second.text.size(); layouts_.erase(found); }
+            layout_bytes_ += text.size();
+            layouts_.emplace(key, Layout{text, fk, value});
+        }
+        return value;
+    }
+    bool bitmap(int width, int height, DIBSECTION& dib) {
+        if (!target_) {
+            IDWriteBitmapRenderTarget* raw = nullptr;
+            if (FAILED(interop_->CreateBitmapRenderTarget(nullptr, width, height, &raw))) return false;
+            target_ = dwrite_owned(raw);
+            target_->SetPixelsPerDip(1);
+            target_w_ = width; target_h_ = height;
+        } else if (width > target_w_ || height > target_h_) {
+            width = std::max(width, target_w_); height = std::max(height, target_h_);
+            if (FAILED(target_->Resize(width, height))) return false;
+            target_w_ = width; target_h_ = height;
+        }
+        return GetObjectW(GetCurrentObject(target_->GetMemoryDC(), OBJ_BITMAP), sizeof(dib), &dib) == sizeof(dib)
+            && dib.dsBm.bmBits && dib.dsBm.bmBitsPixel == 32;
+    }
+    bool paint(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+               const Color& color, const Rect& clip, bool mono, float degrees = 0) {
+        if (text.empty() || color.a == 0) return true;
+        if (!cv.px || !interop_) return false;
+        auto value = layout(text, size, weight, mono);
+        if (!value) return false;
+        DWRITE_TEXT_METRICS metrics{};
+        DWRITE_OVERHANG_METRICS overhang{};
+        if (FAILED(value->GetMetrics(&metrics)) || FAILED(value->GetOverhangMetrics(&overhang))) return false;
+        const float radians = degrees * .0174532925199433f, cs = std::cos(radians), sn = std::sin(radians);
+        const float lx = -std::max(0.f, overhang.left) - 1, ly = -std::max(0.f, overhang.top) - 1;
+        const float rx = std::max(metrics.widthIncludingTrailingWhitespace, metrics.layoutWidth + overhang.right) + 1;
+        const float by = std::max(metrics.height, metrics.layoutHeight + overhang.bottom) + 1;
+        float left = std::numeric_limits<float>::max(), top = left, right = -left, bottom = -left;
+        for (int i = 0; i < 4; ++i) {
+            const float dx = (i & 1) ? rx : lx, dy = (i & 2) ? by : ly;
+            const float px = x + dx * cs - dy * sn, py = y + dx * sn + dy * cs;
+            left = std::min(left, px); right = std::max(right, px);
+            top = std::min(top, py); bottom = std::max(bottom, py);
+        }
+        Rect visible = Rect(left, top, right - left, bottom - top).intersect(Rect(0, 0, float(cv.w), float(cv.h)));
+        if (clip.w >= 0) visible = visible.intersect(clip);
+        if (cv.clipped) visible = visible.intersect(Rect(float(cv.clip_x0), float(cv.clip_y0),
+            float(cv.clip_x1 - cv.clip_x0), float(cv.clip_y1 - cv.clip_y0)));
+        if (visible.empty()) return true;
+        const int x0 = int(std::floor(visible.x)), y0 = int(std::floor(visible.y));
+        const int x1 = int(std::ceil(visible.right())), y1 = int(std::ceil(visible.bottom()));
+        DIBSECTION dib{};
+        if (!bitmap(std::min(4096, x1 - x0), std::min(512, y1 - y0), dib)) return false;
+        Renderer renderer(target_.get(), params_.get(), RGB(color.r, color.g, color.b));
+        // DirectWrite 在真实背景上应用系统 gamma、对比度和 ClearType 参数。
+        // 不从黑底白字提取灰度掩膜，避免深浅主题使用同一掩膜导致笔画失真。
+        GdiFlush();
+        auto row = [&](int index) {
+            // BitmapRenderTarget 保证 top-down；GetObject 返回的 biHeight 仍可能为正。
+            return static_cast<uint8_t*>(dib.dsBm.bmBits) + size_t(index) * dib.dsBm.bmWidthBytes;
+        };
+        for (int ty = y0; ty < y1; ty += target_h_) for (int tx = x0; tx < x1; tx += target_w_) {
+            const int rows = std::min(target_h_, y1 - ty), cols = std::min(target_w_, x1 - tx);
+            for (int j = 0; j < rows; ++j)
+                std::memcpy(row(j), cv.px + size_t(ty + j) * cv.stride + size_t(tx) * 4, size_t(cols) * 4);
+            const DWRITE_MATRIX transform{cs, sn, -sn, cs, x - tx, y - ty};
+            target_->SetCurrentTransform(&transform);
+            if (FAILED(value->Draw(nullptr, &renderer, 0, 0))) return false;
+            GdiFlush();
+            for (int j = 0; j < rows; ++j) {
+                uint8_t* dst = cv.px + size_t(ty + j) * cv.stride + size_t(tx) * 4;
+                const uint8_t* src = row(j);
+                if (color.a == 255) {
+                    std::memcpy(dst, src, size_t(cols) * 4);
+                    for (int i = 0; i < cols; ++i) dst[i * 4 + 3] = 255;
+                    continue;
+                }
+                for (int i = 0; i < cols; ++i, dst += 4, src += 4) {
+                    for (int ch = 0; ch < 3; ++ch)
+                        dst[ch] = uint8_t((unsigned(src[ch]) * color.a + unsigned(dst[ch]) * (255 - color.a) + 127) / 255);
+                    dst[3] = 255;
+                }
+            }
+        }
+        return true;
+    }
+public:
+    explicit DirectWriteTextRenderer(std::string path = {}) : path_(std::move(path)) {}
+    ~DirectWriteTextRenderer() override { release(); }
+    void init(float dpi, const std::string& family, const std::string& mono) override {
+        GdiTextRenderer::init(dpi, family, mono);
+        family_ = to_wide(family.empty() ? default_ui_font_family() : family);
+        mono_ = to_wide(mono.empty() ? "Consolas" : mono);
+        wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+        locale_ = GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH) ? locale : L"en-US";
+        module_ = LoadLibraryW(L"dwrite.dll");
+        if (!module_) return;
+        using Create = HRESULT (WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+        const auto create = reinterpret_cast<Create>(GetProcAddress(module_, "DWriteCreateFactory"));
+        IDWriteFactory* raw = nullptr;
+        if (!create || FAILED(create(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(&raw)))) return;
+        factory_ = dwrite_owned(raw);
+        IDWriteGdiInterop* interop = nullptr;
+        IDWriteRenderingParams* params = nullptr;
+        if (FAILED(raw->GetGdiInterop(&interop))) { factory_.reset(); return; }
+        interop_ = dwrite_owned(interop);
+        if (FAILED(raw->CreateRenderingParams(&params))) { interop_.reset(); factory_.reset(); return; }
+        params_ = dwrite_owned(params);
+        IDWriteRenderingParams* natural = nullptr;
+        if (SUCCEEDED(raw->CreateCustomRenderingParams(params->GetGamma(), params->GetEnhancedContrast(),
+            params->GetClearTypeLevel(), params->GetPixelGeometry(), DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &natural)))
+            params_ = dwrite_owned(natural);
+        // DirectWrite 的通用 CJK 回退可能选到宋体；UI 正文应优先无衬线 UI 字体。
+        // 映射仍由系统 shaping/fallback 引擎处理，只在主字体缺字时介入。
+        IDWriteFactory2* factory2 = nullptr;
+        if (SUCCEEDED(raw->QueryInterface(__uuidof(IDWriteFactory2), reinterpret_cast<void**>(&factory2)))) {
+            const auto advanced = dwrite_owned(factory2);
+            IDWriteFontFallbackBuilder* builder_raw = nullptr;
+            if (SUCCEEDED(factory2->CreateFontFallbackBuilder(&builder_raw))) {
+                const auto builder = dwrite_owned(builder_raw);
+                const wchar_t* preferred = L"Microsoft YaHei UI";
+                if (locale_.compare(0, 2, L"ja") == 0) preferred = L"Yu Gothic UI";
+                else if (locale_.compare(0, 2, L"ko") == 0) preferred = L"Malgun Gothic";
+                else if (locale_.find(L"TW") != std::wstring::npos || locale_.find(L"HK") != std::wstring::npos
+                    || locale_.find(L"Hant") != std::wstring::npos) preferred = L"Microsoft JhengHei UI";
+                const wchar_t* families[] = {preferred, L"Microsoft YaHei UI", L"Microsoft JhengHei UI",
+                    L"Yu Gothic UI", L"Malgun Gothic"};
+                const DWRITE_UNICODE_RANGE ranges[] = {{0x2e80, 0x9fff}, {0xac00, 0xd7af},
+                    {0xf900, 0xfaff}, {0xff00, 0xffef}, {0x20000, 0x323af}};
+                IDWriteFontFallback* system_raw = nullptr;
+                HRESULT hr = builder->AddMapping(ranges, 5, families, 5);
+                if (SUCCEEDED(hr) && SUCCEEDED(factory2->GetSystemFontFallback(&system_raw))) {
+                    const auto system = dwrite_owned(system_raw);
+                    hr = builder->AddMappings(system_raw);
+                    IDWriteFontFallback* mapped = nullptr;
+                    if (SUCCEEDED(hr) && SUCCEEDED(builder->CreateFontFallback(&mapped))) fallback_ = dwrite_owned(mapped);
+                }
+            }
+        }
+        if (!path_.empty()) {
+            const std::wstring relative = to_wide(path_);
+            const DWORD length = GetFullPathNameW(relative.c_str(), 0, nullptr, nullptr);
+            std::wstring absolute(length, L'\0');
+            if (length && GetFullPathNameW(relative.c_str(), length, &absolute[0], nullptr)
+                && SUCCEEDED(raw->RegisterFontCollectionLoader(&loader_))) {
+                loader_registered_ = true;
+                IDWriteFontCollection* collection = nullptr;
+                if (SUCCEEDED(raw->CreateCustomFontCollection(&loader_, absolute.c_str(),
+                    UINT32(absolute.size() * sizeof(wchar_t)), &collection))) collection_ = dwrite_owned(collection);
+            }
+            // 文件解析/加载失败时保留原来的 GDI 私有字体行为。
+            if (!collection_) {
+                interop_.reset();
+                if (loader_registered_) factory_->UnregisterFontCollectionLoader(&loader_);
+                loader_registered_ = false; factory_.reset();
+            }
+        }
+    }
+    void release() override {
+        layouts_.clear(); formats_.clear(); layout_bytes_ = 0;
+        target_.reset(); target_w_ = target_h_ = 0;
+        collection_.reset();
+        if (loader_registered_ && factory_) factory_->UnregisterFontCollectionLoader(&loader_);
+        loader_registered_ = false;
+        fallback_.reset(); params_.reset(); interop_.reset(); factory_.reset();
+        if (module_) { FreeLibrary(module_); module_ = nullptr; }
+        GdiTextRenderer::release();
+    }
+    float measure(const std::string& text, float size, int weight) override {
+        return width(text, size, weight, false);
+    }
+    float measure_mono(const std::string& text, float size, int weight) override {
+        return width(text, size, weight, true);
+    }
+    float width(const std::string& text, float size, int weight, bool mono) {
+        auto value = layout(text, size, weight, mono);
+        DWRITE_TEXT_METRICS metrics{};
+        if (value && SUCCEEDED(value->GetMetrics(&metrics))) return metrics.widthIncludingTrailingWhitespace;
+        return mono ? GdiTextRenderer::measure_mono(text, size, weight) : GdiTextRenderer::measure(text, size, weight);
+    }
+    float ascent(float size, int weight) override {
+        const auto fmt = format(size, weight, false);
+        return fmt.value ? fmt.baseline : GdiTextRenderer::ascent(size, weight);
+    }
+    float ascent_mono(float size, int weight) override {
+        const auto fmt = format(size, weight, true);
+        return fmt.value ? fmt.baseline : GdiTextRenderer::ascent_mono(size, weight);
+    }
+    float line_height(float size, int weight) override {
+        const auto fmt = format(size, weight, false);
+        return fmt.value ? fmt.height : GdiTextRenderer::line_height(size, weight);
+    }
+    void caret_positions(const std::string& text, float size, int weight, std::vector<float>& out) override {
+        auto value = layout(text, size, weight, false);
+        if (!value) { GdiTextRenderer::caret_positions(text, size, weight, out); return; }
+        const auto wide = to_wide(text);
+        out.assign(1, 0.f);
+        for (size_t i = 0; i < wide.size(); ++i) {
+            if (wide[i] >= 0xd800 && wide[i] <= 0xdbff && i + 1 < wide.size()
+                && wide[i + 1] >= 0xdc00 && wide[i + 1] <= 0xdfff) ++i;
+            FLOAT x = 0, y = 0;
+            DWRITE_HIT_TEST_METRICS hit{};
+            if (FAILED(value->HitTestTextPosition(UINT32(i), TRUE, &x, &y, &hit))) {
+                GdiTextRenderer::caret_positions(text, size, weight, out); return;
+            }
+            out.push_back(x);
+        }
+    }
+    void draw(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+              const Color& color, const Rect& clip) override {
+        if (!paint(cv, text, x, y, size, weight, color, clip, false))
+            GdiTextRenderer::draw(cv, text, x, y, size, weight, color, clip);
+    }
+    void draw_mono(Canvas& cv, const std::string& text, float x, float y, float size, int weight,
+                   const Color& color, const Rect& clip) override {
+        if (!paint(cv, text, x, y, size, weight, color, clip, true))
+            GdiTextRenderer::draw_mono(cv, text, x, y, size, weight, color, clip);
+    }
+    void draw_rot(Canvas& cv, const std::string& text, float cx, float cy, float size, int weight,
+                  const Color& color, const Rect& clip, float degrees) override {
+        const float hw = measure(text, size, weight) * .5f, hh = line_height(size, weight) * .5f;
+        const float radians = degrees * .0174532925199433f, cs = std::cos(radians), sn = std::sin(radians);
+        if (!paint(cv, text, cx - hw * cs + hh * sn, cy - hw * sn - hh * cs, size, weight, color, clip, false, degrees))
+            GdiTextRenderer::draw_rot(cv, text, cx, cy, size, weight, color, clip, degrees);
+    }
 };
 #endif // AINO_PLATFORM_WINDOWS
 
@@ -3689,23 +4053,22 @@ struct Ui::Impl {
     Cursor cursor = Cursor::Arrow;
     // AINO_PROF=1 时按图元分项累计耗时，定位"这一帧花在哪"。
     bool     prof_on = false;
-    uint64_t pf_fill_us = 0, pf_stroke_us = 0, pf_text_us = 0,
-             pf_circle_us = 0, pf_shadow_us = 0, pf_measure_us = 0;
-    uint32_t pf_fill_n = 0, pf_stroke_n = 0, pf_text_n = 0,
-             pf_circle_n = 0, pf_shadow_n = 0, pf_measure_n = 0;
+    uint64_t pf_fill_us = 0, pf_stroke_us = 0, pf_text_us = 0, pf_circle_us = 0;
+    uint32_t pf_fill_n = 0, pf_stroke_n = 0, pf_text_n = 0, pf_circle_n = 0;
     // 面积/字符数：用来分"面积大"还是"每像素慢" —— 只有耗时没有面积，
     // 没法判断该优化算法还是该少画。
-    uint64_t pf_fill_px = 0, pf_stroke_px = 0, pf_text_ch = 0;
+    uint64_t pf_fill_px = 0, pf_text_ch = 0;
 
     Canvas* canvas = nullptr;
     TextRenderer* text = nullptr;
+    // 本帧 clear() 的页面底色，clear_used 区分"本帧没调用过 clear() 和清成了白色"。
+    // X11 后端拿它同步窗口背景像素（见 x11_update_background）：服务器在尺寸变化
+    // 时只会用背景色补画面。
+    Color clear_color = Color::hex(0xFFFFFF);
+    bool clear_used = false;
 
     // ---- 布局测量模式（见 Ui::begin_measure）----
-    // 置位后图元与命中测试都只把 box 并进 measure_acc，不落地。
-    // 两重保险：图元与命中测试在入口判 measure_on；同时 begin_measure 会把
-    // canvas 摘成 null —— 绕过图元直接 raster_* 的控件（rating / spinner /
-    // sparkline 的 area 填充）只要判了空就不会落地。sparkline 当初就是只靠
-    // "每个控件自己记得判 measure_on"漏掉的：它在屏幕左上角留下了一块折线。
+    // 图元与命中测试仅累计边界；同时摘除画布，阻止直接光栅化路径落笔。
     bool measure_on = false;
     bool measure_any = false;
     Rect measure_acc{};
@@ -3717,20 +4080,13 @@ struct Ui::Impl {
         Rect q = r;
         // 只应用测量期间新增的裁剪，外层视口不能裁掉待测的屏幕外内容。
         for (size_t i = measure_clip_depth; i < clip_logic.size(); ++i) {
-            const Rect& clip = clip_logic[i];
-            const float x0 = std::max(q.x, clip.x), y0 = std::max(q.y, clip.y);
-            const float x1 = std::min(q.right(), clip.right()), y1 = std::min(q.bottom(), clip.bottom());
-            if (x1 <= x0 || y1 <= y0) return;
-            q = Rect(x0, y0, x1 - x0, y1 - y0);
+            q = q.intersect(clip_logic[i]);
+            if (q.empty()) return;
         }
-        // 滚动区里的内容只算**视口内**的部分：内层列表画了 20 行、视口只有 164px，
-        // 全算进来会把卡片撑成 600px（滚动区的内容天生超出，这正是它存在的理由）。
+        // 滚动内容只按视口内的可见部分参与外层布局测量。
         if (!scroll_stack.empty()) {
-            const Rect& cb = scroll_stack.back().box;
-            const float x0 = std::max(q.x, cb.x), y0 = std::max(q.y, cb.y);
-            const float x1 = std::min(q.right(), cb.right()), y1 = std::min(q.bottom(), cb.bottom());
-            if (x1 <= x0 || y1 <= y0) return;
-            q = Rect(x0, y0, x1 - x0, y1 - y0);
+            q = q.intersect(scroll_stack.back().box);
+            if (q.empty()) return;
         }
         if (q.w <= 0.0f && q.h <= 0.0f) return;
         if (!measure_any) { measure_acc = q; measure_any = true; return; }
@@ -3746,9 +4102,7 @@ struct Ui::Impl {
     uint64_t active = 0;          // 正在被按住的控件
     uint64_t active_scope_id = 0;
     uint64_t hot_scope_id = 0;
-    // 本帧的按下已经被谁领走了。一帧里可能有多个控件同时包含指针位置
-    // （叠放的卡片、滚出视口但还压在页脚下面的列表行），而"按下"这个事件
-    // 只属于其中一个 —— 否则一次点击会被画两次、动两个状态。
+    // 同一按下事件只允许一个控件认领，防止重叠控件重复响应。
     bool press_taken = false;
     uint64_t next_hot = 0;
     uint64_t next_hot_scope_id = 0;
@@ -3772,10 +4126,7 @@ struct Ui::Impl {
         return false;                                 // 空白 → 空白
     }
 
-    // 有些控件只看指针位置、根本不产生 interact：spinner / skeleton 的悬停动画、
-    // tooltip / hover_card 的锚点、split_pane 的分隔条。它们不登记的话，
-    // "指针移动不重绘"会连它们一起冻住 —— 鼠标压上去转圈也不转。
-    // 登记成"悬停区域"就行：进出这些矩形会排帧，区域内部移动仍然跳过。
+    // 无 interact 调用的控件也需登记悬停区，保证进出区域时触发重绘。
     bool next_region_hit = false;
     void hover_region(const Rect& r) {
         if (measure_on || r.w <= 0.0f || r.h <= 0.0f) return;
@@ -3792,9 +4143,7 @@ struct Ui::Impl {
     void* focus = nullptr;        // 当前获得键盘焦点的控件
     uint64_t focus_id = 0;
     uint64_t focus_scope_id = 0;
-    // 焦点是**鼠标点出来**的还是键盘走出来的。macOS 只有键盘焦点画焦点环：
-    // 点一下按钮就留一圈蓝（Web 的 :focus-visible 之外的默认行为）很有"网页感"，
-    // 而文本类控件点进去本来就有环，所以它们照旧画。
+    // 普通控件仅为键盘焦点绘制焦点环；文本编辑控件单独处理焦点外观。
     bool focus_by_mouse = false;
 
     // 文本编辑状态
@@ -3858,16 +4207,8 @@ struct Ui::Impl {
     detail::WidgetStateTable<TextLines> text_lines;
     uint64_t text_lines_serial = 0;
 
-    // 本帧 interact() 的调用序号。立即模式下"调用顺序 = 绘制顺序 = 层级"，
-    // 序号小的先画、在下面，所以它可以直接当 z 序用。每帧归零重数。
-    //
-    // 帧末的 deferred 弹层是个例外：它们视觉上在最上面，但序号落在**所有**普通
-    // 控件之后，光比大小分不清"弹层自己的内容"和"弹层之后画的普通控件"（后者
-    // 也在弹层下面，理应被挡住）。所以 end_frame() 起跑 deferred 之前把 seq 抬到
-    // Z_FRAME_END，给帧末层划出一段独立的序号区：
-    //   普通控件 [1, Z_FRAME_END)      帧末弹层内容 [Z_FRAME_END, ...)
-    // 弹层登记闸门时用 Z_FRAME_END 当层级号，于是普通控件"怎么画都"低于弹层，
-    // 而弹层内容自己永远在上面。见 gate_claim() 的注释。
+    // 每帧的交互调用序号对应绘制层级。普通控件使用 [1, Z_FRAME_END)，
+    // 帧末浮层使用 [Z_FRAME_END, ...)，避免后调用的普通控件越过浮层输入闸门。
     static constexpr uint64_t Z_FRAME_END = 1ull << 40;
     uint64_t seq = 0;
 
@@ -3885,10 +4226,7 @@ struct Ui::Impl {
     };
 
     // ---- 浮层输入闸门 ----
-    // 立即模式的绘制顺序决定视觉层级，交互却按调用顺序处理：最后画的对话框
-    // 其实最晚拿到点击，于是点遮罩会连带点到底下的按钮（穿透）。
-    // 这里反过来 —— 上一帧登记过的浮层决定本帧谁能接收输入。
-    // 浮层可能在普通控件之后调用，需使用上一帧记录提前阻挡输入。
+    // 浮层可能晚于普通控件调用，使用上一帧的区域与层级记录提前阻挡输入。
     // 槽位数：一次只能有 8 个"可交互区"被放行。一个浮层通常占 2~3 个
     // （触发器 + 面板 + 面板里的按钮），所以这够 popover + dialog + drawer
     // 同时开着。超出的 claim 会被丢弃 —— 表现为那个区域点不动，不会崩。
@@ -3977,7 +4315,7 @@ struct Ui::Impl {
     size_t   wrap_bytes = 0;
     size_t   wrap_evictions = 0;      // 统计：被淘汰的段数（探针用）
 
-    // 单字宽度缓存：首次折行时每个码点只问一次 GDI。
+    // 缓存码点宽度，减少折行时对文字后端的重复测量。
     std::unordered_map<uint64_t, float> adv_cache;
 
     struct DeferredCall { uint64_t scope; std::function<void()> fn; };
@@ -3985,13 +4323,7 @@ struct Ui::Impl {
 
     // 布局栈
     std::vector<Rect> clips;
-    // 裁剪区的**逻辑坐标**副本。clips 存的是物理矩形（已经过变换与 DPI 缩放），
-    // 而命中测试用的是逻辑坐标，两套对不上，所以并行记一份。
-    //
-    // 为什么命中必须看裁剪：滚动区把内容裁到视口，可是**裁剪只发生在绘制阶段** ——
-    // 列表溢出视口的那些行照样按坐标参与 interact()。gallery 的侧边栏一旦滚到中段，
-    // 页脚（主题按钮）那一片下面就压着十几行看不见的导航项，点按钮会被最下面那行
-    // 抢走：页面莫名切走，按钮一点反应没有。
+    // 与物理绘制裁剪并行维护逻辑裁剪，防止不可见的滚动项参与命中测试。
     std::vector<Rect> clip_logic;
     Rect clip_logic_cur;
     bool clip_logic_on = false;
@@ -3999,13 +4331,7 @@ struct Ui::Impl {
     void recompute_clip_logic() {
         if (clip_logic.empty()) { clip_logic_on = false; clip_logic_cur = Rect(); return; }
         Rect c = clip_logic[0];
-        for (size_t i = 1; i < clip_logic.size(); ++i) {
-            const float x0 = std::max(c.x, clip_logic[i].x);
-            const float y0 = std::max(c.y, clip_logic[i].y);
-            const float x1 = std::min(c.right(), clip_logic[i].right());
-            const float y1 = std::min(c.bottom(), clip_logic[i].bottom());
-            c = Rect(x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0));
-        }
+        for (size_t i = 1; i < clip_logic.size(); ++i) c = c.intersect(clip_logic[i]);
         clip_logic_cur = c;
         clip_logic_on = true;
     }
@@ -4058,11 +4384,7 @@ struct Ui::Impl {
         if (clips.empty()) { effective_clip = Rect(0, 0, -1, -1); }
         else {
             Rect c = clips[0];
-            for (size_t i = 1; i < clips.size(); ++i) {
-                float x0 = std::max(c.x, clips[i].x), y0 = std::max(c.y, clips[i].y);
-                float x1 = std::min(c.right(), clips[i].right()), y1 = std::min(c.bottom(), clips[i].bottom());
-                c = Rect(x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0));
-            }
+            for (size_t i = 1; i < clips.size(); ++i) c = c.intersect(clips[i]);
             effective_clip = c;
         }
         if (canvas) {
@@ -4262,6 +4584,7 @@ void Ui::release_state_scope(uint64_t id) {
 void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->frame_open = true;
     impl->timed_repaint = false;
+    impl->clear_used = false;
     impl->width = w;
     impl->height = h;
     impl->dt = (dt > 0.0f && dt < 1.0f) ? dt : (1.0f / 60.0f);
@@ -4330,7 +4653,7 @@ void Ui::end_frame() {
 
     // 清掉"本帧一次性"的输入事件
     Input& in = impl->input;
-    // 按下的控件可能因列表刷新、滚动或切页不再绘制；松手后统一释放，避免锁死其余控件。
+    // 原控件可能因刷新、切页或布局变化消失；延迟控件消费完松手后统一释放。
     if (!in.down[0]) impl->active = 0;
     for (int i = 0; i < 3; ++i) { in.pressed[i] = false; in.released[i] = false; }
     in.wheel = 0.0f;
@@ -4489,7 +4812,6 @@ struct Interact {
     bool pressed = false;    // 本帧刚按下
     bool held = false;       // 持续按住
     bool clicked = false;    // 本帧完成一次点击
-    bool double_clicked = false;
 };
 
 inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled) {
@@ -4532,7 +4854,7 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled)
     if (im->active == id) {
         res.held = in.down[0];
         if (in.released[0]) {
-            if (inside) { res.clicked = true; res.double_clicked = in.double_click; }
+            if (inside) res.clicked = true;
             im->active = 0;
         }
     }
@@ -4609,6 +4931,8 @@ inline void rrect_poly(const Ui::Impl* im, const Rect& r, float radius, std::vec
 void Ui::clear(const Color& c) {
     if (impl->measure_on) return;
     if (impl->canvas) impl->canvas->clear(c);
+    impl->clear_color = c;
+    impl->clear_used = true;
 }
 
 void Ui::fill_rect(const Rect& r, const Color& c, float radius) {
@@ -4717,7 +5041,6 @@ void Ui::draw_image(const Image& image, const Rect& box) {
 
 void Ui::stroke_rect(const Rect& r, const Color& c, float radius, float width) {
     detail::ProfTick _pt(&impl->pf_stroke_us, &impl->pf_stroke_n, impl->prof_on);
-    if (impl->prof_on) impl->pf_stroke_px += uint64_t(std::max(r.w, 0.0f) * std::max(r.h, 0.0f) * impl->scale * impl->scale);
     if (impl->measure_on) { if (c.a != 0 && !r.empty()) impl->measure_add(r); return; }
     if (!impl->canvas || c.a == 0 || r.empty()) return;
     const float w = std::max(impl->xf_len(width), 0.6f);
@@ -5200,8 +5523,7 @@ inline size_t utf8_step(const std::string& s, size_t i) {
 
 inline bool is_break_space(unsigned char c) { return c == ' ' || c == '\t'; }
 
-// 单个码点的宽度（带缓存）。折行时逐字量宽是热点：没有这层缓存，每个字
-// 都要走一次 measure → 哈希 → 字符串比较（首次还要一次 GDI 往返）。
+// 按字号、字重和码点缓存步进，避免折行时重复调用文字后端。
 inline uint64_t glyph_key(float pfs, int weight, uint32_t cp) {
     const uint64_t q = uint64_t(uint32_t(int(pfs * 4.0f + 0.5f)));
     return (q << 40) ^ (uint64_t(uint32_t(weight & 0xFFFF)) << 24) ^ uint64_t(cp);
@@ -5405,20 +5727,14 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
 
     // 文字裁剪到自身布局区域，防止内容越过容器边界。
     Rect clip = impl->effective_clip;
-    if (clip.w >= 0.0f) {
-        const float x0 = std::max(clip.x, pb.x), y0 = std::max(clip.y, pb.y);
-        const float x1 = std::min(clip.right(), pb.right()), y1 = std::min(clip.bottom(), pb.bottom());
-        clip = Rect(x0, y0, std::max(x1 - x0, 0.0f), std::max(y1 - y0, 0.0f));
-    } else {
-        clip = pb;
-    }
+    clip = clip.w >= 0.0f ? clip.intersect(pb) : pb;
     if (clip.w <= 0.0f || clip.h <= 0.0f) return;
 
     // 逻辑单位换算（旋转路径里按逻辑坐标定位，再映射中心点）
     const float inv = 1.0f / std::max(impl->scale * tscale, 0.0001f);
 
     // ---- 旋转路径 ----
-    // 每一行按自己的中心点定位，交给 GDI 用 lfEscapement 原生旋转。
+    // 每行按自身中心定位，由平台文字后端完成旋转。
     // 多行也能转：行的排列方向在局部坐标系里仍然是竖着往下，整块一起转。
     if (impl->xf_rotated()) {
         const float angle = impl->xf_angle() * 57.2957795f;
@@ -5446,7 +5762,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
         return;
     }
 
-    // 快路径：单行 + 不换行 —— 绝大多数调用走这里，行为与从前逐字节一致。
+    // 无换行的单行文字直接测量、定位和绘制。
     if (!st.wrap && text.find('\n') == std::string::npos) {
         const float tw = impl->text->measure(text, pfs, weight);
         float x = pb.x;
@@ -5474,8 +5790,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
     else if (st.valign == VAlign::Top) y0 = pb.y;
     else                               y0 = pb.bottom() - total;
 
-    // 只画落在裁剪区里的行。滚动区的长文档里一屏通常只有几十行可见，
-    // 但 lines 可能上万行；全量交给 GDI 是纯浪费（每行一次 UTF-8→UTF-16 转换）。
+    // 只绘制裁剪区内的行，避免为不可见内容调用文字后端。
     int i0 = 0, i1 = n - 1;
     if (step > 0.01f) {
         i0 = detail::clampi(int(std::floor((clip.y - y0) / step)) - 1, 0, n - 1);
@@ -6083,12 +6398,8 @@ void Ui::code_text(const std::string& text, const Rect& box, const Style& st) {
 // =============================================================================
 //  8.9.1  代码块（只读）
 //
-//  画廊、文档站这类程序要展示源码，所以这里带一个最小词法器：拆行 → 每行切段
-//  → 逐段着色。切段不只是为了颜色，同色相邻字符合并后，一行十几次 GDI 调用
-//  能压到三五次。
-//
-//  不做完整语法解析：代码块是给人看的，颜色只用来帮眼睛分块，认错一个标识符
-//  的类别不会有什么后果。字符串/注释/数字这三类是必须正确的，其余尽力。
+//  最小词法器按行切分并着色；合并相邻同色片段以减少文字绘制调用。
+//  仅作语法高亮，不进行完整的 C++ 语法解析。
 // =============================================================================
 namespace detail {
 
@@ -6779,7 +7090,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         }
 
         // 剪贴板。三条纪律：
-        //  · 剪贴板回调可能为空（Ui 脱离 Window 使用时没人绑），
+        //  · impl->set_clipboard 可能为空（Ui 脱离 Window 使用时没人绑），
         //    直接调会抛 bad_function_call → terminate，所以每个调用点都判空；
         //  · 没有选区时**不碰**系统剪贴板，否则按一下 Ctrl+C 就把用户刚复制的
         //    东西清空了；
@@ -7340,8 +7651,7 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
 
     bool changed = false;
     if (in.clicked) { open = !open; impl->flags[id] = open ? 1.0f : 0.0f; }
-    // Esc 关闭列表。网页端的 Select 支持，桌面端更必须有 —— 否则打开之后
-    // 只能靠点外部来收，键盘用户没有出路。
+    // Esc 允许在不改变选中项的情况下关闭列表。
     if (open && impl->input.key_pressed[KEY_ESC]) { open = false; impl->flags[id] = 0.0f; }
 
     const float t_hover = detail::animate_value(impl, id * 53u + 1u, (in.hovered || open) ? 1.0f : 0.0f, 18.0f);
@@ -7378,10 +7688,7 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
         if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
         Rect list(box.x, ly, box.w, list_h);
 
-        // ---- 逐项交互：必须在**帧内**做完 ----
-        // 早先把交互放在 deferred 里，写回的是调用方栈上的 int*（帧末早就出栈了），
-        // 而且 changed 永远是 false —— 表现就是"点了没反应"。menu 也是这么处理的：
-        // 交互帧内、绘制帧末。
+        // 选择和返回值在本次调用内结算；帧末回调仅绘制，不持有调用方的局部指针。
         const float pad = 4.0f;
         std::vector<Rect>    rects(items.size());
         std::vector<uint64_t> ids(items.size());
@@ -8632,30 +8939,25 @@ void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
     // Tooltip 默认 11pt Medium，水平与垂直内边距分别为 6px 和 3px。
     const float fs = st.font_size > 0.0f ? st.font_size : 11.0f;
     const float padx = 6.0f, pady = 3.0f;
-    const float max_w = std::max(1.0f, std::min(560.0f, width() - 16.0f));
-    const float w = std::min(max_w, text_width(text, fs, 500) + padx * 2.0f);
-    Style ts;
-    ts.font_size = fs;
-    ts.font_weight = 500;
-    ts.wrap = true;
-    ts.valign = VAlign::Top;
-    const float text_h = std::max(line_height(fs), text_height(text, std::max(1.0f, w - padx * 2.0f), ts));
-    ts.align = text_h > line_height(fs) + 0.5f ? Align::Left : Align::Center;
-    const float h = std::min(std::max(1.0f, height() - 8.0f), text_h + pady * 2.0f);
+    const float w = text_width(text, fs, 500) + padx * 2.0f;
+    const float h = std::max(line_height(fs), fs * 1.2f) + pady * 2.0f;
     float x = anchor.cx() - w * 0.5f;
     float y = anchor.y - h - 7.0f;
     if (y < 4.0f) y = anchor.bottom() + 7.0f;          // 上方放不下就翻到下方
     x = detail::clampf(x, 4.0f, std::max(4.0f, width() - w - 4.0f));
-    y = detail::clampf(y, 4.0f, std::max(4.0f, height() - h - 4.0f));
 
-    const Style st_copy = st;
-    deferred([this, x, y, w, h, text, padx, pady, ts, th, st_copy]() mutable {
+    deferred([this, x, y, w, h, text, fs, th, st_copy = st]() {
         const Rect box(x, y, w, h);
         detail::pop_shadow(*this, box, 5.0f, th, 0);
         fill_rect(box, !st_copy.bg.is_none() ? st_copy.bg : th.tooltip_bg, 5.0f);
         if (!th.tooltip_stroke.is_none() && th.tooltip_stroke.a > 0)
             stroke_rect(box, th.tooltip_stroke, 5.0f, 0.6f);
-        draw_text(text, box.inset(padx, pady), !st_copy.fg.is_none() ? st_copy.fg : th.label, ts);
+        Style ts;
+        ts.font_size = fs;
+        ts.font_weight = 500;
+        ts.align = Align::Center;
+        ts.valign = VAlign::Middle;
+        draw_text(text, box, !st_copy.fg.is_none() ? st_copy.fg : th.label, ts);
     });
 }
 
@@ -8898,8 +9200,7 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
         const bool closing = (impl->input.pressed[0] || impl->input.pressed[1])
                           && !in_list && !in_bar;
 
-        std::vector<std::string> litems = src;
-        deferred([this, list, rects, ids, lhov, litems, fs]() mutable {
+        deferred([this, list, rects, ids, lhov, litems = src, fs]() {
             detail::paint_menu(*this, list, litems, rects, ids, lhov, -1, false, fs);
         });
 
@@ -8922,8 +9223,7 @@ bool Ui::dialog(const std::string& title, const std::string& body, bool* open,
                        const Rect& box, const Style& st) {
     if (!open || !*open) return false;
     const Theme& th = impl->theme;
-    // 面板自身占用输入层级；紧随其后的滚轮读取没有 interact()，也必须位于闸门之上。
-    const uint64_t z_first = ++impl->seq;
+    const uint64_t z_first = impl->seq + 1;
     // 参考资料 `Alert/3 Options + Cancel`：面板 r10、无描边（层次全靠 Primary 投影）、
     // 内边距 16/20、标题 13 Bold、正文 **11 Regular 85%**（不是 50% 的次要灰）。
     const float rad = st.radius >= 0.0f ? st.radius : 10.0f;
@@ -8936,14 +9236,10 @@ bool Ui::dialog(const std::string& title, const std::string& body, bool* open,
     if (!box.contains(kin.mouse.x, kin.mouse.y) && (kin.pressed[0] || kin.pressed[1])) dismiss = true;
     if (kin.key_pressed[KEY_ESC]) dismiss = true;
 
-    // 绘制：面板 + 投影（**不铺整屏黑幕** —— macOS 的模态只是窗口失去焦点，
-    // 不会被压暗；整屏半透明黑是 Web Dialog 的 overlay）
+    // 面板与投影提供层次，不铺整屏遮罩。
     detail::pop_shadow(*this, box, rad, th, 2);
     fill_rect(box, !st.bg.is_none() ? st.bg : th.popover_bg, rad);
-    // 面板不描边：macOS 靠投影与底色分层，一圈 1px 会让它看起来像 Web 的卡片
-
-    // 文字必须裁在面板里 —— 正文一长就会横着爬出去（溢出到遮罩上的字最难发现，
-    // 因为遮罩本身是半透明黑，看起来只是"有点脏"）。
+    // 标题和正文均受面板裁剪约束。
     push_clip(box);
     const float title_lh = line_height(fs);
     Style hs;
@@ -9131,10 +9427,10 @@ inline bool group_cell(Ui& ui, Ui::Impl* im, uint64_t id, const Rect& r, const s
         ui.fill_rect(Rect(r.x, r.y + (r.h - dh) * 0.5f, 1.0f, dh), th.label3, 0.0f);
     }
 
-    // 与单选分段一致：选中项使用主题色实底和白字。
+    // 分组按钮的选中面在浅色下加深、深色下提亮，以区别于轨道。
     const Rect inner = r.inset(2.0f, 2.0f);
     const float ir = inner.h * 0.5f;
-    const Color pill = !st.border_color.is_none() ? st.border_color : th.tint;
+    const Color pill = th.is_dark() ? Color::hex(0x3A3A3A) : Color::hex(0xE6E6E6);
     if (t_on > 0.01f) {
         ui.fill_rect_s(inner, pill.scaled_alpha(t_on), ir, 0.35f);
     } else if (t_h > 0.01f) {
@@ -9805,7 +10101,7 @@ bool Ui::calendar(int* year, int* month, int* day, const Rect& box, const Style&
             if (is_sel) fill_rect_s(dot, th.tint, dia * 0.5f, 0.0f);
             else if (t_h > 0.01f) fill_rect_s(dot, th.label5.scaled_alpha(t_h), dia * 0.5f, 0.0f);
 
-            char buf[16];
+            char buf[8];
             std::snprintf(buf, sizeof buf, "%d", d);
             Style ds;
             ds.font_size = fs - 1.0f;
@@ -10257,8 +10553,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
 
     if (!close) {
         impl->gate_claim(list, Impl::Z_FRAME_END);
-        std::vector<std::string> items_copy = items;
-        deferred([this, list, rects, ids, hov, items_copy, fs]() mutable {
+        deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
             detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
         });
     }
@@ -10414,14 +10709,9 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         close = true;
     }
 
-    // ---- 帧末绘制 ----
-    const Theme th_c = th;
-    std::vector<std::string> items_c = items;
-    std::vector<int> vis_c = vis;
-    const std::string query_c = query;
-    const int hi_c = hi;
-    const int sel_c = *index;
-    deferred([this, list, sr, rad, item_h, fs, th_c, items_c, vis_c, query_c, hi_c, sel_c, rows]() {
+    // 帧末回调按值持有快照，调用方和控件状态可在返回后继续变化。
+    deferred([this, list, sr, rad, item_h, fs, th_c = th, items_c = items, vis_c = vis,
+              query_c = query, hi_c = hi, sel_c = *index, rows]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
         detail::pop_shadow(*this, list, lrad, th_c, 0);
@@ -10564,14 +10854,8 @@ inline ScrollbarGeom scrollbar_geom(const Rect& box, float offset, float max_off
     return g;
 }
 
-// macOS 的滚动条是 **overlay**：只在滚动 / 悬停时出现，停手约 0.9 秒后淡出。
-// 常驻的细条是 Windows 与浏览器的习惯 —— 一条永远挂在那里的 3px 竖线，是
-// "这是个网页控件"最直白的提示。activity 记在 flags 里（按滚动区 id 区分）。
-//
-// 四个状态槽（偏移 / 激活时刻 / 上次偏移 / 拖动抓点）全部从**滚动区自己的 id**
-// 派生。早先 alpha / prev / grab 走 scrollbar_id()（它会在"栈顶 box 相同"时
-// 悄悄换成滚动区 id），而 end_scroll() 又自己拼一套 hash_combine —— 两套键只是
-// 碰巧相等，改任一处的键名就会漂。
+// Overlay 滚动条在滚动或悬停时出现，停手 0.9 秒后淡出。
+// 激活时刻、上次偏移和拖动抓点均从滚动区 id 派生，统一状态归属。
 inline uint64_t scrollbar_slot(uint64_t id, const char* kind) {
     return hash_combine(id, hash_string(kind));
 }
@@ -10622,8 +10906,7 @@ inline bool scrollbar_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float
     return on_track;
 }
 
-// 画一次滚动条：夹偏移 → 吃交互 → 判"刚动过" → 淡出。
-// end_scroll() 和 scroll_bar() 走同一份实现（早先两处各写一遍，连 prev 的键都不同）。
+// end_scroll() 与 scroll_bar() 共用交互、偏移钳制和淡出逻辑。
 struct ScrollbarDraw {
     float offset = 0.0f;
     bool  need_frame = false;   // 淡出中途，需要下一帧继续推进
@@ -10931,28 +11214,18 @@ struct Window::Impl {
     // 上一帧的时刻（毫秒）。每窗口独立 —— 见 render() 里的说明。
     uint64_t last_frame_ms = 0;
     std::chrono::steady_clock::time_point next_frame_at{};
-    // 上一帧的"再要一帧"是组件自己提的（spinner / 光标闪烁 / hover 插值），
-    // 而不是用户输入触发的。主循环靠它决定要不要按 60fps 节流：
-    // 区分不出来的话，只要有一个连续动画在跑，need_frame 就恒为真 →
-    // 主循环退化成满速重绘（实测空闲 CPU 98%）。
+    // 组件请求的连续重绘单独节流，避免动画令主循环忙等。
     bool self_repaint = false;
     // 连续动画的重绘预算（毫秒/帧）。默认 16ms ≈ 60fps；调大可显著降低
     // spinner / 光标闪烁这类常驻动画的 CPU（代价是动画帧率下降）。
     uint32_t anim_budget_ms = 16;
-    // 上一帧是不是"只因为指针移动才要重画"的。这类帧单独按 move_budget_ms
-    // 合并；拖动（active != 0）、动画、点击、键盘、重绘请求都不走这个预算。
-    //
-    // 现在指针移动本身已经按"悬停目标变没变"过滤过了（见 Impl::hover_would_change），
-    // 能被排出来的帧必然真的会改变画面，所以默认不再额外降频（16ms 与动画同一档）。
-    // 留这个字段是给"极低功耗"场景用的：调到 33/50 就是 30/20fps 的悬停反馈。
+    // 仅由悬停变化触发的帧按 move_budget_ms 合并；拖动、点击与键盘输入不受此预算限制。
     bool move_only = false;
     uint32_t move_budget_ms = 16;
     // 关掉"同一控件内移动不重绘"的优化。只有一种应用需要：
     // 帧回调里画了跟着指针跑的东西（自定义准星、拖影），又不经过任何控件。
     bool hover_skip = true;
-    // AINO_FRAME_LOG=1 时把每帧渲染耗时打到 stderr，用来定位"谁在吃 CPU"。
-    // 值是文件路径时写文件 —— WIN32 子系统的程序没有控制台，stderr 是无效句柄，
-    // 重定向到文件也拿不到任何输出（实测：0 字节），而示例程序全是 WIN32 子系统。
+    // AINO_FRAME_LOG=1 输出到 stderr；指定路径则写文件，适用于没有控制台的 Windows 程序。
     bool frame_log = false;
     struct FileCloser { void operator()(std::FILE* file) const { std::fclose(file); } };
     std::unique_ptr<std::FILE, FileCloser> frame_log_out;
@@ -11120,10 +11393,7 @@ void Window::render(const std::function<void(Ui&)>& frame) {
 }
 Ui&   Window::ui() { return impl->ui; }
 void  Window::set_theme(const Theme& t) {
-    // 与"渲染实际在用的那份主题"比较（不是 Window 自己的副本，否则用户直接改
-    // ui.set_theme() 之后这里会误判成"没变"）。
-    // 少了这一步，在帧回调里每帧调用 set_theme 会让 need_frame 永远为真，
-    // 主循环退化成忙等（实测 ~960fps、空闲吃满一个核）。
+    // 与 Ui 正在使用的主题比较，兼容直接调用 ui.set_theme()，并避免相同主题触发重绘。
     if (impl->ui.impl->theme.same_as(t)) { impl->theme = t; return; }
     impl->theme = t;
     impl->ui.set_theme(t);
@@ -11198,6 +11468,7 @@ struct Win32State {
     HWND hwnd = nullptr;
     HICON icon_big = nullptr, icon_small = nullptr;
     std::wstring icon_path;
+    std::wstring private_font_path;
     HDC mem_dc = nullptr;
     HBITMAP hbmp = nullptr;
     void* bits = nullptr;
@@ -11216,7 +11487,6 @@ struct Win32State {
     // 为什么要高度：候选窗是**挂在组合窗底下**的 —— 输入法自己算，我们的
     // ImmSetCandidateWindow 说了不算。所以想让候选窗贴着输入框，就得把组合窗
     // 整体上移它自己的高度，让它的**底边**落在框底（反正它已经被我们涂透明了）。
-    HWND ime_ghost = nullptr;
     int  ime_ghost_h = 0;
 
     // 待消费的输入
@@ -11343,10 +11613,10 @@ inline int win_map_vk(WPARAM vk) {
     }
 }
 
-inline void win_append_utf16(std::string& out, uint32_t unit) {
+// pending_high 挂在窗口状态上，不是函数级 static：后者是**进程级**共享的，
+// 两个窗口交替收字符时，A 窗口留下的半个代理对会被 B 窗口的下一个字符拼走。
+inline void win_append_utf16(std::string& out, uint32_t& pending_high, uint32_t unit) {
     // 处理代理对，否则 emoji / 扩展汉字会被切成两个非法码点
-    static uint32_t pending_high = 0;
-    (void)pending_high;
     if (unit >= 0xD800 && unit <= 0xDBFF) { pending_high = unit; return; }
     uint32_t cp = unit;
     if (unit >= 0xDC00 && unit <= 0xDFFF && pending_high) {
@@ -11382,7 +11652,7 @@ inline void win_create_backbuffer(Win32State* s, int w, int h) {
     // 换上新的，旧的被换出后才允许删除
     HBITMAP old = reinterpret_cast<HBITMAP>(SelectObject(s->mem_dc, hb));
     if (!old || old == HGDI_ERROR) { DeleteObject(hb); return; }
-    if (old && old == s->hbmp) DeleteObject(old);
+    if (old == s->hbmp) DeleteObject(old);
     s->hbmp = hb;
     SetBkMode(s->mem_dc, TRANSPARENT);
 
@@ -11520,43 +11790,32 @@ inline void win_set_ime_pos(Win32State* s, float caret_x, float top, float botto
     api.rel_ctx(s->hwnd, himc);
 }
 
-// 微软拼音这类 TSF 输入法经 CUAS 转发时，会**自己在进程里**开一个
-// "MSCTFIME Composition" 顶层窗口画组字串。我们已经把同一串画进输入框了，
-// 两个一起出现就是重影 —— 用户截图里"框里框外各一份"就是这个。
-// 这个窗口属于本进程（不一定在 UI 线程），按 pid + 类名找出来藏掉；
-// 候选窗是另一个类（"MSCTFIME UI"），绝不能动 —— 那个我们画不了。
-struct AinoImeHideCtx { DWORD pid; void* st; };
+// TSF/CUAS 的组合窗与控件自绘的预编辑文本重复；仅隐藏本进程的
+// MSCTFIME Composition 窗口，保留 MSCTFIME UI 候选窗。
+struct AinoImeHideCtx { DWORD pid; Win32State* state; };
 
 inline BOOL CALLBACK aino_hide_ime_comp_cb(HWND w, LPARAM lp) {
+    const auto* ctx = reinterpret_cast<const AinoImeHideCtx*>(lp);
     DWORD p = 0;
     GetWindowThreadProcessId(w, &p);
-    if (p != reinterpret_cast<AinoImeHideCtx*>(lp)->pid) return TRUE;
+    if (p != ctx->pid) return TRUE;
     wchar_t cls[64];
     if (!GetClassNameW(w, cls, 64)) return TRUE;
     if (lstrcmpW(cls, L"MSCTFIME Composition") != 0) return TRUE;
 
-    // ① 先把它变成"全透明的分层窗"。这一步才是防闪烁的关键。
-    //    SW_HIDE 是**状态**操作，可输入法在每次组字更新时会再 ShowWindow 一次 ——
-    //    我们 20 ms 后才压回去，于是"亮一下、藏起来、再亮一下"。
-    //    实测：空闲时它是干净的（240 帧零变化），**每个按键**都会露出一次
-    //    （框下 11x15 的小白块），连打就是用户说的"一直闪烁"。
-    //    分层 + alpha=0 之后窗口**照旧是可见的**（输入法不会再来抢显示），
-    //    只是画不出任何像素；WS_EX_TRANSPARENT 让点击穿过去，别挡住输入框。
-    //    对不可见的窗口也照做：提前上好，等它下次亮出来时已经是透明的。
+    // 输入法可在更新时重新显示组合窗；预设透明分层样式避免再次显示时闪烁。
+    // WS_EX_TRANSPARENT 防止透明组合窗阻挡输入框点击。
     LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
     const LONG_PTR want = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
     if (want != ex) SetWindowLongPtrW(w, GWL_EXSTYLE, want);
-    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);   // 幂等，重复调不心疼
+    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
 
-    // ② 再藏一次当兜底：万一分层没生效（老主题／输入法重置样式），至少还挡得住。
+    // 分层样式未生效或被输入法重置时仍尝试隐藏。
     if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
-    // ③ 记下它和它的高度，给定位用（见 win_set_ime_pos：候选窗贴着它的底边）。
-    if (auto* st = reinterpret_cast<Win32State*>(reinterpret_cast<AinoImeHideCtx*>(lp)->st))
-        st->ime_ghost = w;
+    // 记录组合窗高度，用于将候选窗定位到输入框底边。
     RECT gr{};
-    if (GetWindowRect(w, &gr) && gr.bottom > gr.top)
-        if (auto* st = reinterpret_cast<Win32State*>(reinterpret_cast<AinoImeHideCtx*>(lp)->st))
-            st->ime_ghost_h = int(gr.bottom - gr.top);
+    if (GetWindowRect(w, &gr) && gr.bottom > gr.top && ctx->state)
+        ctx->state->ime_ghost_h = int(gr.bottom - gr.top);
     return TRUE;
 }
 
@@ -11764,7 +12023,7 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_CHAR: {
         uint32_t unit = uint32_t(w);
-        if (unit >= 32 || unit == 9) win_append_utf16(s->text_in, unit);
+        if (unit >= 32 || unit == 9) win_append_utf16(s->text_in, s->high_surrogate, unit);
         s->owner->need_frame = true;
         return 0;
     }
@@ -11801,7 +12060,7 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
 
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
-        // 正常鼠标松开也会触发 WM_CAPTURECHANGED，必须保留那次 released 供控件处理。
+        // 正常松手也会触发 WM_CAPTURECHANGED，必须保留 released 供本帧控件处理。
         if (m == WM_CANCELMODE || s->btn_down[0] || s->btn_down[1] || s->btn_down[2]) {
             for (int i = 0; i < 3; ++i) s->btn_down[i] = s->btn_pressed[i] = s->btn_released[i] = false;
             s->owner->ui.impl->active = 0;
@@ -11868,8 +12127,8 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     // 家族名排版。注册失败不致命 —— 家族名解析不到时上面已经退回 font_family。
     if (!cfg.font_path.empty()) {
         const std::wstring wp = to_wide(cfg.font_path);
-        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) > 0)
-            SendMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0, 0);
+        // 私有注册只影响本进程，不广播 WM_FONTCHANGE，避免被其它进程的窗口阻塞。
+        if (AddFontResourceExW(wp.c_str(), FR_PRIVATE, nullptr) > 0) s->private_font_path = wp;
     }
 
     static bool class_registered = false;
@@ -11932,14 +12191,17 @@ inline void w32_create(Window* self, const WindowConfig& cfg) {
     HWND hwnd = CreateWindowExW(0, L"AinoWindowClass", wtitle.c_str(), style,
                                 px, py, win_w, win_h,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), s);
-    if (!hwnd) { delete s; o->native = nullptr; return; }
+    if (!hwnd) {
+        if (!s->private_font_path.empty()) RemoveFontResourceExW(s->private_font_path.c_str(), FR_PRIVATE, nullptr);
+        delete s; o->native = nullptr; return;
+    }
 
     o->scale = float(win_dpi_of(hwnd)) / 96.0f;
 
     // 内嵌资源与显式 .ico 都按当前窗口 DPI 分别设置大小图标。
     win_update_icons(s, win_dpi_of(hwnd));
 
-    GdiTextRenderer* tr = new GdiTextRenderer();
+    DirectWriteTextRenderer* tr = new DirectWriteTextRenderer(cfg.font_path);
     tr->init(o->scale, o->theme.font_family, o->theme.font_family_mono);
     o->text = tr;
     o->ui.impl->text = tr;
@@ -11958,11 +12220,10 @@ inline void w32_destroy(Window* self) {
     Window::Impl* o = self->impl;
     Win32State* s = reinterpret_cast<Win32State*>(o->native);
     if (!s) return;
+    // 字体先脱离 DC，再销毁后备缓冲和私有注册；Impl 析构可再次安全 release。
+    if (o->text) o->text->release();
     if (s->mem_dc) {
-        // 顺序有讲究：DeleteObject 对"仍被选进 DC 的位图"会失败，而 DC 又要
-        // 在没有位图选着的时候删。所以：
-        //   换入 1×1 替身 → 删被换出的后备位图 → 删 DC（顺带释放替身）→ 删替身。
-        // 旧写法只做了第一步和 DeleteDC，那个替身一直删不掉（每窗口漏一个 GDI 位图）。
+        // GDI 位图被选入 DC 时不能删除；先换出后备位图，销毁 DC 后再释放替身。
         HBITMAP tmp = CreateCompatibleBitmap(s->mem_dc, 1, 1);
         if (tmp) {
             HBITMAP old = reinterpret_cast<HBITMAP>(SelectObject(s->mem_dc, tmp));
@@ -11979,6 +12240,7 @@ inline void w32_destroy(Window* self) {
     if (s->hwnd && IsWindow(s->hwnd)) DestroyWindow(s->hwnd);
     if (s->icon_big) DestroyIcon(s->icon_big);
     if (s->icon_small) DestroyIcon(s->icon_small);
+    if (!s->private_font_path.empty()) RemoveFontResourceExW(s->private_font_path.c_str(), FR_PRIVATE, nullptr);
     delete s;
     o->native = nullptr;
 }
@@ -12061,13 +12323,11 @@ inline WinPreciseTimer& win_timer() {
     return t;
 }
 
-// 每 120 帧汇总一次渲染耗时（只在 AINO_FRAME_LOG=1 时被调用）。
+// 启用 AINO_FRAME_LOG 时每 60 帧汇总一次渲染耗时。
 inline void win_frame_log(Window::Impl* o, uint64_t render_us) {
     ++o->frame_log_n;
     o->frame_log_sum += render_us;
     if (render_us > o->frame_log_worst) o->frame_log_worst = uint32_t(render_us);
-    // 60 帧一块：交互驱动的帧是零散的（拖着鼠标扫过一排控件才有几帧），
-    // 攒到 120 帧往往要等很久，探针还没采到样进程就被关掉了。
     if (o->frame_log_n >= 60) {
         std::FILE* out = o->frame_log_out ? o->frame_log_out.get() : stderr;
         const double n = double(o->frame_log_n);
@@ -12096,10 +12356,10 @@ inline void win_frame_log(Window::Impl* o, uint64_t render_us) {
                 o->ui.impl->pf_text_n ? tms * 1000.0 / double(o->ui.impl->pf_text_n / unsigned(n)) : 0.0,
                 per(o->ui.impl->pf_circle_us), o->ui.impl->pf_circle_n / unsigned(n));
             o->ui.impl->pf_fill_us = o->ui.impl->pf_stroke_us = o->ui.impl->pf_text_us = 0;
-            o->ui.impl->pf_circle_us = o->ui.impl->pf_shadow_us = 0;
+            o->ui.impl->pf_circle_us = 0;
             o->ui.impl->pf_fill_n = o->ui.impl->pf_stroke_n = o->ui.impl->pf_text_n = 0;
-            o->ui.impl->pf_circle_n = o->ui.impl->pf_shadow_n = 0;
-            o->ui.impl->pf_fill_px = o->ui.impl->pf_stroke_px = o->ui.impl->pf_text_ch = 0;
+            o->ui.impl->pf_circle_n = 0;
+            o->ui.impl->pf_fill_px = o->ui.impl->pf_text_ch = 0;
         }
         o->frame_log_n = 0; o->frame_log_sum = 0; o->frame_log_worst = 0;
         o->t_feed = o->t_cb = o->t_end = o->t_present = 0;
@@ -12123,16 +12383,17 @@ bool Window::poll() {
         // 线程计时器（组字期间压输入法浮动组合窗用的）。这种消息 hwnd 为空、
         // 没有窗口过程可派发，只能在这儿消费。它**故意**不置 need_frame ——
         // 否则组字时会被这个计时器拖着 50fps 重绘。
-        if (!msg.hwnd && msg.message == WM_TIMER && s->ime_timer
-            && msg.wParam == s->ime_timer) {
-            detail::win_hide_ime_comp_window(s);
-            continue;
+        if (!msg.hwnd && msg.message == WM_TIMER) {
+            detail::Win32State* target = s->ime_timer == msg.wParam ? s : nullptr;
+            if (!target) for (Window* window : detail::scheduled_windows()) {
+                auto* sibling = reinterpret_cast<detail::Win32State*>(window->impl->native);
+                if (sibling && sibling->ime_timer == msg.wParam) { target = sibling; break; }
+            }
+            if (target) { detail::win_hide_ime_comp_window(target); continue; }
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    // 托盘菜单／系统回调可在派发消息时提交业务事件；本轮就消费唤醒，避免延后执行。
-    if (o->wake_signal.consume()) o->need_frame = true;
     return o->running;
 }
 
@@ -12497,7 +12758,6 @@ struct FcApi {
     int  (*add_bool)(void*, const char*, int) = nullptr;
     int  (*config_substitute)(void*, void*, int) = nullptr;
     void  (*default_substitute)(void*) = nullptr;
-    void* (*font_match)(void*, void*, int*) = nullptr;
     void* (*font_sort)(void*, void*, int, void*, int*) = nullptr;
     void  (*font_set_destroy)(void*) = nullptr;
     int  (*get_string)(void*, const char*, int, unsigned char**) = nullptr;
@@ -12532,7 +12792,6 @@ struct FcApi {
         add_bool          = reinterpret_cast<decltype(add_bool)>(dlsym(lib, "FcPatternAddBool"));
         config_substitute = reinterpret_cast<decltype(config_substitute)>(dlsym(lib, "FcConfigSubstitute"));
         default_substitute= reinterpret_cast<decltype(default_substitute)>(dlsym(lib, "FcDefaultSubstitute"));
-        font_match        = reinterpret_cast<decltype(font_match)>(dlsym(lib, "FcFontMatch"));
         font_sort         = reinterpret_cast<decltype(font_sort)>(dlsym(lib, "FcFontSort"));
         font_set_destroy  = reinterpret_cast<decltype(font_set_destroy)>(dlsym(lib, "FcFontSetDestroy"));
         get_string        = reinterpret_cast<decltype(get_string)>(dlsym(lib, "FcPatternGetString"));
@@ -12543,13 +12802,13 @@ struct FcApi {
         charset_destroy   = reinterpret_cast<decltype(charset_destroy)>(dlsym(lib, "FcCharSetDestroy"));
         if (!init || !pattern_create || !pattern_destroy || !add_string || !add_double
             || !add_integer || !add_bool || !config_substitute || !default_substitute
-            || !font_match || !font_sort || !font_set_destroy || !get_string || !get_integer) {
+            || !font_sort || !font_set_destroy || !get_string || !get_integer) {
             x11_trace("fontconfig: dlsym 不全，放弃");
             dlclose(lib);
             lib = nullptr;
             return false;
         }
-        init();          // 读配置文件 + 建字体缓存；失败也继续（FcFontMatch 会给一个空表）
+        init();          // 加载配置和字体缓存；后续构建会检查匹配结果。
         x11_trace("fontconfig: loaded %s -> %p", used ? used : "?", lib);
         return true;
     }
@@ -12831,10 +13090,10 @@ private:
             }
             // 第一条覆盖汉字的字体没进前 cap 条 → 手动插到主字体后面。
             if (cjk_found && cjk_pos < 0) {
-                f.files.insert(f.files.begin() + (f.files.empty() ? 0 : 1), cjk_file);
-                f.indices.insert(f.indices.begin() + (f.indices.empty() ? 0 : 1), cjk_index);
-                f.charsets.insert(f.charsets.begin() + (f.charsets.empty() ? 0 : 1), cjk_charset);
                 cjk_pos = f.files.empty() ? 0 : 1;
+                f.files.insert(f.files.begin() + cjk_pos, cjk_file);
+                f.indices.insert(f.indices.begin() + cjk_pos, cjk_index);
+                f.charsets.insert(f.charsets.begin() + cjk_pos, cjk_charset);
             }
             fc.font_set_destroy(sort);
             if (x11_trace_on())
@@ -13247,13 +13506,24 @@ struct X11State {
     GC gc = nullptr;
     XImage* img = nullptr;
     std::vector<uint8_t> buffer;
-    Atom wm_delete = 0;
+    Atom wm_delete = 0, wm_protocols = 0; // WM_PROTOCOLS 不是预定义 atom，需要 Intern
     XIM im = nullptr;
     XIC ic = nullptr;
     XFontSet im_font = nullptr;
     bool im_position = false, im_focused = false, window_focused = false;
     XPoint im_spot{-1, -1};
     int pw = 0, ph = 0;
+    // 窗口背景像素。服务器在每次尺寸变化时用它重铺整窗，等客户端重画；首帧之前
+    // 取主题底色，之后跟随 ui.clear() 的页面底色。background_set 区分"没设过"和 0。
+    const Visual* visual = nullptr;
+    unsigned long background = 0;
+    bool background_set = false;
+    // _NET_WM_SYNC_REQUEST（见 x11_init_sync）。sync_serial 是管理器要的计数器
+    // 目标值，0 = 没有待回应的请求。
+    Atom sync_request = 0;
+    unsigned long sync_counter = 0, sync_counter_ext = 0;
+    uint64_t sync_serial = 0;
+    bool sync_extended = false, sync_configured = false, sync_deferred = false;
     ::Window settings_owner = 0;
     Atom settings_selection = 0, settings_property = 0, resource_manager = 0, manager = 0;
     WindowConfig config;
@@ -13473,6 +13743,151 @@ inline int x11_map_keysym(KeySym ks) {
     }
 }
 
+// 8 位分量按窗口 visual 的掩码排成像素值。后备缓冲固定按 0x00RRGGBB 排，背景像素
+// 却要交给服务器按 visual 解释，不能直接复用缓冲里的那个整数。
+inline unsigned long x11_color_pixel(const Visual* visual, const Color& c) {
+    auto channel = [](unsigned long mask, int value) -> unsigned long {
+        if (!mask)
+            return 0;
+        int shift = 0, bits = 0;
+        while (!(mask >> shift & 1))
+            ++shift;
+        for (auto rest = mask; rest; rest >>= 1)
+            bits += int(rest & 1);
+        const unsigned long scaled = (static_cast<unsigned long>(value) * ((1ul << bits) - 1) + 127) / 255;
+        return scaled << shift;
+    };
+    return channel(visual->red_mask, c.r) | channel(visual->green_mask, c.g) |
+           channel(visual->blue_mask, c.b);
+}
+
+// 服务器在窗口尺寸变化时先用背景像素重铺整窗，之后才轮到客户端重画。这个颜色只能
+// 是单色，取 ui.clear() 的页面底色：补出来的画面与页面同色，不再露出一块白。
+// 只在颜色变化时发请求，也不清窗口 —— 已经画好的内容留到下一次暴露。
+inline void x11_update_background(X11State* s, const Color& c) {
+    const unsigned long pixel = x11_color_pixel(s->visual, c);
+    if (s->background_set && s->background == pixel)
+        return;
+    XSetWindowBackground(s->dpy, s->win, pixel);
+    s->background = pixel;
+    s->background_set = true;
+}
+
+// XSync 客户端接口的 ABI 子集。不引 <X11/extensions/Xsync.h>、不加 -lXext：理由同
+// freetype / fontconfig，仓库只依赖 libX11。libXext.so.6 在 X11 桌面上必然存在；
+// 取不到就不声明 _NET_WM_SYNC_REQUEST，窗口照常缩放。
+struct XSyncValue {
+    int hi;
+    unsigned int lo;
+};
+struct XSyncApi {
+    int (*initialize)(Display*, int*, int*) = nullptr;
+    unsigned long (*create_counter)(Display*, XSyncValue) = nullptr;
+    int (*set_counter)(Display*, unsigned long, XSyncValue) = nullptr;
+    int (*destroy_counter)(Display*, unsigned long) = nullptr;
+};
+inline const XSyncApi& x11_sync_api() {
+    // 模块与函数指针都保留到进程退出，和 freetype / fontconfig 的做法一致。
+    static const XSyncApi api = [] {
+        XSyncApi value;
+        void* lib = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) {
+            x11_trace("libXext: dlopen 失败: %s", dlerror());
+            return value;
+        }
+        value.initialize = reinterpret_cast<decltype(value.initialize)>(dlsym(lib, "XSyncInitialize"));
+        value.create_counter =
+            reinterpret_cast<decltype(value.create_counter)>(dlsym(lib, "XSyncCreateCounter"));
+        value.set_counter = reinterpret_cast<decltype(value.set_counter)>(dlsym(lib, "XSyncSetCounter"));
+        value.destroy_counter =
+            reinterpret_cast<decltype(value.destroy_counter)>(dlsym(lib, "XSyncDestroyCounter"));
+        if (!value.initialize || !value.create_counter || !value.set_counter || !value.destroy_counter) {
+            dlclose(lib);
+            return XSyncApi{};
+        }
+        return value;
+    }();
+    return api;
+}
+inline void x11_sync_set(X11State* s, unsigned long counter, uint64_t value) {
+    const XSyncApi& api = x11_sync_api();
+    if (!counter || !api.set_counter)
+        return;
+    const XSyncValue parts{int(value >> 32), unsigned(value & 0xffffffffu)};
+    api.set_counter(s->dpy, counter, parts);
+    // 管理器靠计数器告警得知这一帧画完了，别把它压到下一轮事件循环。
+    XFlush(s->dpy);
+}
+inline void x11_release_sync(X11State* s) {
+    const XSyncApi& api = x11_sync_api();
+    for (unsigned long counter : {s->sync_counter, s->sync_counter_ext})
+        if (counter && api.destroy_counter)
+            api.destroy_counter(s->dpy, counter);
+    s->sync_counter = s->sync_counter_ext = 0;
+}
+
+// _NET_WM_SYNC_REQUEST（EWMH）：管理器交互缩放时先发这个请求、再改窗口尺寸，并在
+// 客户端把新尺寸画完之前冻结本窗口的显示（合成器一直显示上一帧）。客户端的应答是
+// 把计数器置到管理器给的序号。属性里放两个计数器：只有一个按旧式协议处理，有两个
+// 则第二个走扩展协议（帧进行中为奇数、画完为偶数）。布局与 GTK 一致。
+inline void x11_init_sync(X11State* s) {
+    const XSyncApi& api = x11_sync_api();
+    int major = 0, minor = 0;
+    if (!api.set_counter || !api.initialize(s->dpy, &major, &minor))
+        return;
+    const XSyncValue zero{0, 0u};
+    s->sync_counter = api.create_counter(s->dpy, zero);
+    s->sync_counter_ext = api.create_counter(s->dpy, zero);
+    if (!s->sync_counter || !s->sync_counter_ext) {
+        x11_release_sync(s);
+        return;
+    }
+    s->sync_request = XInternAtom(s->dpy, "_NET_WM_SYNC_REQUEST", False);
+    x11_trace("sync: counters old=0x%lx extended=0x%lx", s->sync_counter, s->sync_counter_ext);
+    const unsigned long counters[2] = {s->sync_counter, s->sync_counter_ext};
+    XChangeProperty(s->dpy, s->win, XInternAtom(s->dpy, "_NET_WM_SYNC_REQUEST_COUNTER", False), XA_CARDINAL,
+                    32, PropModeReplace, reinterpret_cast<const unsigned char*>(counters), 2);
+}
+
+// 管理器即将改变窗口尺寸：_NET_WM_SYNC_REQUEST 之后紧跟着 ConfigureNotify。
+// 记下它要的计数器值，画完新尺寸那一帧后在 x11_sync_done() 里写入。
+inline void x11_sync_request(X11State* s, const XClientMessageEvent& message) {
+    const uint64_t target =
+        uint64_t(uint32_t(message.data.l[2])) | (uint64_t(uint32_t(message.data.l[3])) << 32);
+    if (!target)
+        return;
+    s->sync_serial = target;
+    s->sync_extended = message.data.l[4] != 0 && s->sync_counter_ext != 0;
+    x11_trace("sync: request target=%llu extended=%d", static_cast<unsigned long long>(target),
+              int(s->sync_extended));
+    s->sync_configured = s->sync_deferred = false;
+    s->owner->need_frame = true;
+    s->owner->next_frame_at = {};
+    // 扩展协议：奇数表示新尺寸的帧正在画，管理器在此期间不再发下一次缩放。
+    if (s->sync_extended)
+        x11_sync_set(s, s->sync_counter_ext, target | 1);
+}
+
+// 新尺寸的帧已经提交，回应 _NET_WM_SYNC_REQUEST。请求先于 ConfigureNotify 送达；
+// 这一帧开始前还没处理到那次尺寸变化的话，它画的就不是管理器要的尺寸，不能拿去
+// 应答 —— 再排一帧。最多推迟一次，请求之后没有配置事件时照常回应，不会空转。
+inline void x11_sync_done(X11State* s) {
+    if (!s->sync_serial)
+        return;
+    if (!s->sync_configured && !s->sync_deferred) {
+        s->sync_deferred = true;
+        s->owner->need_frame = true;
+        return;
+    }
+    const uint64_t target = s->sync_serial;
+    s->sync_serial = 0;
+    x11_trace("sync: done value=%llu",
+              static_cast<unsigned long long>(s->sync_extended ? (target | 1) + 1 : target));
+    // 扩展协议画完是偶数（目标序号本身是偶数时就是它加 2）。
+    x11_sync_set(s, s->sync_extended ? s->sync_counter_ext : s->sync_counter,
+                 s->sync_extended ? (target | 1) + 1 : target);
+}
+
 inline void x11_create_backbuffer(X11State* s, int w, int h) {
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 16777216u) return;
     if (s->pw == w && s->ph == h && s->img) return;
@@ -13497,6 +13912,12 @@ inline void x11_create_backbuffer(X11State* s, int w, int h) {
     o->canvas.platform_gc = s->gc;
     o->canvas.clear_clip();
     o->client_w = w; o->client_h = h;
+}
+
+// libX11 的 XFlush 发完请求后会把 socket 里已有的事件读进内部队列（见其 _XFlush），
+// 帧末的 x11_present 就在做这件事。之后这些事件不再出现在 fd 上，只 poll 裸 fd 会漏掉。
+inline bool x11_events_queued(X11State* s) {
+    return s && s->dpy && XEventsQueued(s->dpy, QueuedAfterFlush) > 0;
 }
 
 inline void x11_present(X11State* s) {
@@ -13634,8 +14055,18 @@ inline bool x11_handle(X11State* s, XEvent& e) {
         break;
     case ConfigureNotify:
         if (e.xconfigure.window != s->win) break;
-        x11_create_backbuffer(s, e.xconfigure.width, e.xconfigure.height);
-        o->need_frame = true;
+        {
+            // 尺寸真的变了就不等出帧预算：服务器已经用背景色重铺了整窗，这一帧
+            // 每晚一毫秒就多露一毫秒底色。Windows 后端在 WM_SIZE 里同步出帧同理。
+            const bool resized = s->pw != e.xconfigure.width || s->ph != e.xconfigure.height;
+            if (x11_trace_on() && resized)
+                x11_trace("configure %dx%d", e.xconfigure.width, e.xconfigure.height);
+            x11_create_backbuffer(s, e.xconfigure.width, e.xconfigure.height);
+            s->sync_configured = true;
+            o->need_frame = true;
+            if (resized)
+                o->next_frame_at = {};
+        }
         break;
     case MotionNotify:
         s->mx = float(e.xmotion.x); s->my = float(e.xmotion.y);
@@ -13702,51 +14133,21 @@ inline bool x11_handle(X11State* s, XEvent& e) {
         o->need_frame = true;
         break;
     }
-    case SelectionRequest: {
-        const auto& request = e.xselectionrequest;
-        const Atom clipboard = XInternAtom(s->dpy, "CLIPBOARD", False);
-        const Atom targets = XInternAtom(s->dpy, "TARGETS", False);
-        const Atom utf8 = XInternAtom(s->dpy, "UTF8_STRING", False);
-        const Atom plain = XInternAtom(s->dpy, "text/plain;charset=utf-8", False);
-        const Atom property = request.property ? request.property : request.target;
-        XEvent response{};
-        response.xselection.type = SelectionNotify;
-        response.xselection.display = request.display;
-        response.xselection.requestor = request.requestor;
-        response.xselection.selection = request.selection;
-        response.xselection.target = request.target;
-        response.xselection.time = request.time;
-        if (request.selection == clipboard && request.owner == s->win) {
-            if (request.target == targets) {
-                const Atom supported[] = {targets, utf8, plain};
-                XChangeProperty(s->dpy, request.requestor, property, XA_ATOM, 32, PropModeReplace,
-                    reinterpret_cast<const unsigned char*>(supported), 3);
-                response.xselection.property = property;
-            } else if (request.target == utf8 || request.target == plain) {
-                // 分段写入同一个属性，完整复制长诊断，避免超过单次 X11 请求的大小限制。
-                const size_t chunk = size_t(std::max(1L, std::min(65536L, (XMaxRequestSize(s->dpy) - 32L) * 4L)));
-                size_t offset = 0;
-                do {
-                    const auto count = std::min(chunk, s->clipboard_text.size() - offset);
-                    XChangeProperty(s->dpy, request.requestor, property, request.target, 8,
-                        offset ? PropModeAppend : PropModeReplace,
-                        reinterpret_cast<const unsigned char*>(s->clipboard_text.data() + offset), int(count));
-                    offset += count;
-                } while (offset < s->clipboard_text.size());
-                response.xselection.property = property;
-            }
-        }
-        XSendEvent(s->dpy, request.requestor, False, 0, &response);
-        XFlush(s->dpy);
-        break;
-    }
-    case SelectionClear:
-        if (e.xselectionclear.selection == XInternAtom(s->dpy, "CLIPBOARD", False) &&
-            XGetSelectionOwner(s->dpy, e.xselectionclear.selection) != s->win) s->clipboard_text.clear();
-        break;
     case ClientMessage:
-        if (e.xclient.message_type == s->manager && e.xclient.format == 32 && Atom(e.xclient.data.l[1]) == s->settings_selection) {
-            x11_refresh_scale(s); break;
+        if (s->sync_request && e.xclient.message_type == s->wm_protocols && e.xclient.format == 32 &&
+            Atom(e.xclient.data.l[0]) == s->sync_request) {
+            x11_sync_request(s, e.xclient);
+            break;
+        }
+        // 扩展协议下管理器画完会回 _NET_WM_FRAME_DRAWN，应用用不上，只留 trace 便于排查握手。
+        if (x11_trace_on() && e.xclient.message_type == XInternAtom(s->dpy, "_NET_WM_FRAME_DRAWN", True))
+            x11_trace("sync: frame drawn serial=%lld",
+                      static_cast<long long>(uint32_t(e.xclient.data.l[0])) |
+                          (static_cast<long long>(uint32_t(e.xclient.data.l[1])) << 32));
+        if (e.xclient.message_type == s->manager && e.xclient.format == 32 &&
+            Atom(e.xclient.data.l[1]) == s->settings_selection) {
+            x11_refresh_scale(s);
+            break;
         }
         if (Atom(e.xclient.data.l[0]) == s->wm_delete) {
             if (o->cfg.close_requested && !o->cfg.close_requested()) return true;
@@ -13756,7 +14157,8 @@ inline bool x11_handle(X11State* s, XEvent& e) {
         break;
     case PropertyNotify:
         if ((e.xproperty.window == DefaultRootWindow(s->dpy) && e.xproperty.atom == s->resource_manager) ||
-            (e.xproperty.window == s->settings_owner && e.xproperty.atom == s->settings_property)) x11_refresh_scale(s);
+            (e.xproperty.window == s->settings_owner && e.xproperty.atom == s->settings_property))
+            x11_refresh_scale(s);
         break;
     case DestroyNotify:
         if (e.xdestroywindow.window == s->settings_owner) x11_refresh_scale(s);
@@ -13860,9 +14262,19 @@ inline void x11_create(Window* self, const WindowConfig& cfg) {
     const int h = std::max(1, std::min(int((cfg.height > 0 ? cfg.height : 560) * o->scale + .5f), int(scr_h * .92)));
     const int wx = cfg.center ? (scr_w - w) / 2 : 0;
     const int wy = cfg.center ? (scr_h - h) / 2 : 0;
+    // 背景不能用 WhitePixel：服务器每次改尺寸都先拿背景像素重铺整窗，白色会在
+    // 客户端重画之前整窗露出来（快速缩放时的闪白）。先取黑，下面换成主题底色。
     s->win = XCreateSimpleWindow(s->dpy, root, wx, wy, unsigned(w), unsigned(h), 0,
-                                 BlackPixel(s->dpy, screen), WhitePixel(s->dpy, screen));
+                                 BlackPixel(s->dpy, screen), BlackPixel(s->dpy, screen));
     x11_set_title(s->dpy, s->win, cfg.title);
+    {
+        XWindowAttributes attributes{};
+        // 首帧之前窗口已经可见，先铺主题底色。
+        if (XGetWindowAttributes(s->dpy, s->win, &attributes)) {
+            s->visual = attributes.visual;
+            x11_update_background(s, o->theme.window_bg);
+        }
+    }
     if (!cfg.icon_path.empty()) {
         Image icon;
         std::string error;
@@ -13888,7 +14300,10 @@ inline void x11_create(Window* self, const WindowConfig& cfg) {
                  ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask |
                  EnterWindowMask | LeaveWindowMask | FocusChangeMask);
     s->wm_delete = XInternAtom(s->dpy, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(s->dpy, s->win, &s->wm_delete, 1);
+    s->wm_protocols = XInternAtom(s->dpy, "WM_PROTOCOLS", False);
+    x11_init_sync(s);
+    Atom protocols[2] = {s->wm_delete, s->sync_request};
+    XSetWMProtocols(s->dpy, s->win, protocols, s->sync_request ? 2 : 1);
     s->gc = XCreateGC(s->dpy, s->win, 0, nullptr);
 
     // 尺寸约束。X11 没有"不可缩放"这个位，只能把 min 和 max 设成同一个值 ——
@@ -13961,6 +14376,7 @@ inline void x11_destroy(Window* self) {
     // 文本渲染器持有此 Display 的 XFontSet / GC / Pixmap，必须在关闭连接前释放。
     if (o->text) o->text->release();
     if (s->img) { s->img->data = nullptr; XDestroyImage(s->img); s->img = nullptr; }
+    x11_release_sync(s);
     if (s->ic) { XDestroyIC(s->ic); s->ic = nullptr; }
     if (s->im) { XCloseIM(s->im); s->im = nullptr; }
     if (s->im_font) { XFreeFontSet(s->dpy, s->im_font); s->im_font = nullptr; }
@@ -13970,12 +14386,6 @@ inline void x11_destroy(Window* self) {
     if (s->dpy) XCloseDisplay(s->dpy);
     delete s;
     o->native = nullptr;
-}
-
-inline uint64_t x11_ticks_ms() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec / 1000000);
 }
 
 } // namespace detail
@@ -14019,7 +14429,11 @@ void Window::render() {
     ui.end_frame();
     if (!ui.impl->ime_owner && s->ic && s->im_focused) { XUnsetICFocus(s->ic); s->im_focused = false; }
     o->cursor = ui.cursor();
+    // 先换背景再提交：之后任何一次尺寸变化，服务器补的都是这一帧的页面底色。
+    // 不走 clear() 自己铺底的页面跟随主题，免得深色主题下被换回白色。
+    detail::x11_update_background(s, ui.impl->clear_used ? ui.impl->clear_color : ui.theme().window_bg);
     detail::x11_present(s);
+    detail::x11_sync_done(s);
     detail::x11_apply_cursor(s);
 }
 
@@ -14987,7 +15401,6 @@ struct WaylandState {
     uint32_t content_hint = 0, content_purpose = 0, sent_hint = 0, sent_purpose = 0;
     uint64_t text_focus = 0;
     bool configured = false, failed = false, flush_blocked = false;
-    bool visible = true; // 播放器隐藏窗口时继续调度业务帧，但不重新提交表面。
     bool completed_frame = false;
     bool pointer_inside = false, keyboard_inside = false, text_entered = false, text_enabled = false;
     bool clipboard_reading = false;
@@ -15047,7 +15460,6 @@ inline void wayland_dispatch(WaylandState* s) {
 }
 
 inline bool wayland_can_render(const WaylandState* s) {
-    if (s && !s->visible) return !s->failed;
     if (!s || !s->configured || s->failed || s->frame) return false;
     if (s->buffers.size() < 3) return true;
     for (const auto& buffer : s->buffers) if (!buffer->busy) return true;
@@ -15127,7 +15539,6 @@ inline std::unique_ptr<WaylandState::Buffer> wayland_buffer(WaylandState* s) {
     return buffer;
 }
 inline void wayland_present(WaylandState* s) {
-    if (!s->visible) { s->completed_frame = false; return; }
     auto* o = s->owner;
     WaylandState::Buffer* target = nullptr;
     for (auto& buffer : s->buffers) if (!buffer->busy) {
@@ -16016,63 +16427,6 @@ inline void wayland_destroy(Window* self) {
     o->native = nullptr;
 }
 
-// 取消映射后可重新创建 xdg 角色，避免 compositor 保留旧的配置状态。
-inline void wayland_create_role(WaylandState* s) {
-    s->xdg_surface = wl::create(s->shell, 2, wl::xdg_surface, s->surface);
-    if (!s->xdg_surface) return;
-    static const struct { void (*configure)(void*, wl::Proxy*, uint32_t); } configure{
-        [](void* data, wl::Proxy* object, uint32_t serial) {
-            auto* s = static_cast<WaylandState*>(data);
-            wl::request(object, 4, serial);
-            s->configured = true;
-            wayland_scale_changed(s);
-        }
-    };
-    wl::listen(s->xdg_surface, configure, s);
-    s->toplevel = wl::create(s->xdg_surface, 1, wl::xdg_toplevel);
-    if (!s->toplevel) return;
-    static const struct {
-        void (*configure)(void*, wl::Proxy*, int32_t, int32_t, wl::Array*);
-        void (*close)(void*, wl::Proxy*);
-    } toplevel{
-        [](void* data, wl::Proxy*, int32_t width, int32_t height, wl::Array* states) {
-            auto* s = static_cast<WaylandState*>(data);
-            if (width > 0) s->pending_width = width;
-            if (height > 0) s->pending_height = height;
-            s->maximized = false;
-            if (states) for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i)
-                if (static_cast<uint32_t*>(states->data)[i] == 1) s->maximized = true;
-        },
-        [](void* data, wl::Proxy*) {
-            auto* s = static_cast<WaylandState*>(data);
-            if (s->owner->cfg.close_requested && !s->owner->cfg.close_requested()) return;
-            s->owner->running = false;
-        }
-    };
-    wl::listen(s->toplevel, toplevel, s);
-    wl::request(s->toplevel, 2, s->owner->cfg.title.c_str());
-    wl::request(s->toplevel, 3, s->owner->cfg.app_id.empty() ? "aino" : s->owner->cfg.app_id.c_str());
-    wayland_size_hints(s);
-    if (s->decoration_manager) {
-        s->decoration = wl::create(s->decoration_manager, 1, wl::zxdg_toplevel_decoration_v1, s->toplevel);
-        static const struct { void (*configure)(void*, wl::Proxy*, uint32_t); } decoration{
-            [](void* data, wl::Proxy*, uint32_t mode) {
-                auto* s = static_cast<WaylandState*>(data);
-                const int height = mode == 2 ? 0 : 32;
-                if (s->title_height != height) {
-                    s->title_height = height;
-                    wayland_size_hints(s);
-                    wayland_scale_changed(s);
-                }
-            }
-        };
-        if (s->decoration) {
-            wl::listen(s->decoration, decoration, s);
-            wl::request(s->decoration, 1, uint32_t(2));
-        }
-    }
-}
-
 inline void wayland_create(Window* self, const WindowConfig& cfg) {
     if (!wl::available() || !wl::keyboard_available()) {
         std::fprintf(stderr, "[aino/wayland] requires libwayland-client >= 1.20 and libxkbcommon\n");
@@ -16138,8 +16492,59 @@ inline void wayland_create(Window* self, const WindowConfig& cfg) {
         };
         if (s->fractional) wl::listen(s->fractional, listener, s);
     }
-    wayland_create_role(s);
-    if (!s->xdg_surface || !s->toplevel) return;
+    s->xdg_surface = wl::create(s->shell, 2, wl::xdg_surface, s->surface);
+    if (!s->xdg_surface) return;
+    static const struct { void (*configure)(void*, wl::Proxy*, uint32_t); } configure{
+        [](void* data, wl::Proxy* object, uint32_t serial) {
+            auto* s = static_cast<WaylandState*>(data);
+            wl::request(object, 4, serial);
+            s->configured = true;
+            wayland_scale_changed(s);
+        }
+    };
+    wl::listen(s->xdg_surface, configure, s);
+    s->toplevel = wl::create(s->xdg_surface, 1, wl::xdg_toplevel);
+    if (!s->toplevel) return;
+    static const struct {
+        void (*configure)(void*, wl::Proxy*, int32_t, int32_t, wl::Array*);
+        void (*close)(void*, wl::Proxy*);
+    } toplevel{
+        [](void* data, wl::Proxy*, int32_t width, int32_t height, wl::Array* states) {
+            auto* s = static_cast<WaylandState*>(data);
+            if (width > 0) s->pending_width = width;
+            if (height > 0) s->pending_height = height;
+            s->maximized = false;
+            if (states) for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i)
+                if (static_cast<uint32_t*>(states->data)[i] == 1) s->maximized = true;
+        },
+        [](void* data, wl::Proxy*) {
+            auto* s = static_cast<WaylandState*>(data);
+            if (s->owner->cfg.close_requested && !s->owner->cfg.close_requested()) return;
+            s->owner->running = false;
+        }
+    };
+    wl::listen(s->toplevel, toplevel, s);
+    wl::request(s->toplevel, 2, cfg.title.c_str());
+    wl::request(s->toplevel, 3, cfg.app_id.empty() ? "aino" : cfg.app_id.c_str());
+    wayland_size_hints(s);
+    if (s->decoration_manager) {
+        s->decoration = wl::create(s->decoration_manager, 1, wl::zxdg_toplevel_decoration_v1, s->toplevel);
+        static const struct { void (*configure)(void*, wl::Proxy*, uint32_t); } decoration{
+            [](void* data, wl::Proxy*, uint32_t mode) {
+                auto* s = static_cast<WaylandState*>(data);
+                const int height = mode == 2 ? 0 : 32;
+                if (s->title_height != height) {
+                    s->title_height = height;
+                    wayland_size_hints(s);
+                    wayland_scale_changed(s);
+                }
+            }
+        };
+        if (s->decoration) {
+            wl::listen(s->decoration, decoration, s);
+            wl::request(s->decoration, 1, uint32_t(2));
+        }
+    }
     auto text = std::make_unique<UnixTextRenderer>();
     text->init(1, o->theme.font_family, o->theme.font_family_mono);
     if (!text->ready()) {
@@ -16425,10 +16830,7 @@ public:
         if (!line) return;
 
         CGContextSaveGState(ctx);
-        // 裁剪矩形必须镜像 y：这个 CGContext 是 CGBitmapContextCreate 出来的、
-        // 原点在**左下**，而 clip 是"从顶上往下量"的逻辑坐标（和 px 缓冲一致）。
-        // 不镜像的话裁剪带会落到垂直对称的位置上 —— 上方的字被切一半，靠下的字
-        // 整块被裁掉，看起来就是"只有第一行文字画出来了"。
+        // CGContext 原点在左下，Canvas 裁剪区从顶向下计量，应用裁剪前需镜像 y。
         if (clip.w >= 0.0f)
             CGContextClipToRect(ctx, CGRectMake(clip.x, CGFloat(cv.h) - clip.bottom(),
                                                 clip.w, clip.h));
@@ -16611,8 +17013,7 @@ inline void cocoa_feed_input(CocoaState* s) {
 }
 
 // --- NSView 子类的事件回调（C 函数，通过 class_addMethod 注册）---
-// 原来用 setTag:/tag 把 CocoaState* 塞进 view，但 NSView 根本没有 tag 方法
-// （那是 NSControl 的），真机上直接 unrecognized selector 崩掉。改成一张表。
+// NSView 不提供 NSControl 的 tag 接口，使用映射关联 CocoaState。
 inline std::unordered_map<void*, CocoaState*>& cocoa_view_map() {
     static std::unordered_map<void*, CocoaState*> m;
     return m;
@@ -16662,7 +17063,6 @@ inline void cocoa_mouse_down(id self, SEL, id ev) {
     if (button >= 0 && button < 3) { s->btn_down[button] = true; s->btn_pressed[button] = true; }
     s->clicks = int(oc_send<long>(ev, sel_registerName("clickCount")));
     s->owner->need_frame = true;
-    (void)ev;
 }
 
 inline void cocoa_mouse_up(id self, SEL, id ev) {
@@ -17244,6 +17644,12 @@ void Window::run(const std::function<void(Ui&)>& frame) {
             if (o->wake_signal.pending()) limit(0);
             if (o->clipboard_complete) limit(int(std::max<int64_t>(0,
                 std::chrono::ceil<std::chrono::milliseconds>(o->clipboard_deadline - Clock::now()).count())));
+#ifdef AINO_PLATFORM_X11
+            // 帧末 XFlush 读进 Xlib 队列的事件不在 fd 上，队列非空就不能睡，否则一直卡到
+            // 下一个无关事件到来（尺寸变化后新尺寸的那一帧出不来）。
+            if (detail::x11_events_queued(static_cast<detail::X11State*>(o->native)))
+                limit(0);
+#endif
 #ifdef AINO_PLATFORM_WAYLAND
             if (!detail::wayland_can_render(static_cast<detail::WaylandState*>(o->native))) continue;
 #endif
@@ -17320,7 +17726,7 @@ struct X11IconPixels {
         }
     }
 };
-inline std::string x11_icon_trim(std::string value) {
+inline std::string x11_icon_trim(const std::string& value) {
     const auto begin = value.find_first_not_of(" \t\r\n\"'");
     return begin == std::string::npos ? std::string() : value.substr(begin, value.find_last_not_of(" \t\r\n\"'") - begin + 1);
 }
@@ -17945,10 +18351,7 @@ bool Ui::system_icon(SystemIcon icon, const Rect& box, const Color& color) {
     if (mask.alpha.empty()) return false;
     const int left = int(std::floor(physical.cx() - mask.width * .5f));
     const int top = int(std::floor(physical.cy() - mask.height * .5f));
-    // 掩膜本身就在 box 之内（size ≤ min(w,h) 且居中），所以只需要裁到画布和
-    // 当前裁剪区；把裁剪算成一次区间，循环里就不再逐像素判边界。
-    // 早先是 push_clip(box) + 逐像素 blend：一枚 24×24 图标要 576 次边界判断、
-    // 两次裁剪栈重算（实测 2.1 µs），而它每帧的形状和颜色都没变。
+    // 居中的掩膜尺寸不超过 box；一次计算画布与当前裁剪区的交集，避免逐像素判界。
     Canvas& cv = *impl->canvas;
     int x0 = left, x1 = left + mask.width;
     int y0 = top,  y1 = top + mask.height;
