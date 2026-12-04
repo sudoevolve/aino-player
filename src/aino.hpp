@@ -1,3 +1,10 @@
+/**
+ * @file aino.hpp
+ * @brief 单头文件 C++17 桌面 UI：逻辑坐标、UTF-8 文本、CPU 光栅化与事件驱动窗口。
+ * @note 恰好一个编译单元在包含前定义 AINO_IMPLEMENTATION，其余编译单元直接包含。
+ * Linux 默认 X11；定义 AINO_WAYLAND 选择原生 Wayland，所有编译单元须采用一致后端配置。
+ * @note AINO_HPP / AINO_IMPLEMENTED 是内部包含保护；平台探测宏由头文件生成，不应由应用伪造。
+ */
 // =============================================================================
 //  aino.hpp — 单头文件 C++17 桌面 UI 库
 //
@@ -30,10 +37,22 @@
 #  pragma execution_character_set("utf-8")
 #endif
 
+/**
+ * @brief 库的主版本整数；接口兼容策略由发行版本说明确定。
+ */
 #define AINO_VERSION_MAJOR 0
+/**
+ * @brief 库的次版本整数。
+ */
 #define AINO_VERSION_MINOR 5
-#define AINO_VERSION_PATCH 4
-#define AINO_VERSION "0.5.4"
+/**
+ * @brief 库的修订版本整数。
+ */
+#define AINO_VERSION_PATCH 5
+/**
+ * @brief 完整版本的字符串字面量。
+ */
+#define AINO_VERSION "0.5.5"
 
 #include <cstdint>
 #include <cstddef>
@@ -47,25 +66,50 @@
 #include <vector>
 #include <map>
 #include <functional>
+#include <unordered_set>
 
 // -----------------------------------------------------------------------------
 //  平台探测
 // -----------------------------------------------------------------------------
 #if defined(_WIN32) || defined(_WIN64)
+/**
+ * @brief 当前选择 Windows 后端时定义为 1。
+ * @note 由编译平台与 AINO_WAYLAND 配置自动生成。
+ */
 #  define AINO_PLATFORM_WINDOWS 1
 #elif defined(__APPLE__)
+/**
+ * @brief 当前选择 Cocoa 后端时定义为 1。
+ * @note 由编译平台与 AINO_WAYLAND 配置自动生成。
+ */
 #  define AINO_PLATFORM_MACOS 1
 #elif defined(__linux__) || defined(__unix__)
 #  if defined(AINO_WAYLAND)
+/**
+ * @brief 当前选择原生 Wayland 后端时定义为 1。
+ * @note 由编译平台与 AINO_WAYLAND 配置自动生成。
+ */
 #    define AINO_PLATFORM_WAYLAND 1
 #  else
+/**
+ * @brief 当前选择 X11 后端时定义为 1。
+ * @note 由编译平台与 AINO_WAYLAND 配置自动生成。
+ */
 #    define AINO_PLATFORM_X11 1
 #  endif
+/**
+ * @brief Linux/Unix 平台标记，X11 与 Wayland 共用。
+ * @note 由编译平台与 AINO_WAYLAND 配置自动生成。
+ */
 #  define AINO_PLATFORM_UNIX 1
 #else
 #  error "aino: 未支持的平台"
 #endif
 
+/**
+ * @brief aino 桌面 UI 的公共接口；坐标和尺寸默认使用逻辑像素。
+ * @note 字符串默认使用 UTF-8；窗口和 Ui 操作的线程约束见各自声明。
+ */
 namespace aino {
 
 // =============================================================================
@@ -73,29 +117,88 @@ namespace aino {
 // =============================================================================
 
 // 8 位通道颜色。内部混合在 sRGB 空间做（GUI 不追求物理正确的线性混合）。
+/**
+ * @brief 8 位非预乘 RGBA 颜色；通道按 sRGB 数值进行混合。
+ */
 struct Color {
-    uint8_t r = 0, g = 0, b = 0, a = 255;
+    uint8_t r = 0 /**< @brief 红通道，默认 0。 */, g = 0 /**< @brief 绿通道，默认 0。 */, b = 0 /**< @brief 蓝通道，默认 0。 */, a = 255 /**< @brief 不透明度，0 全透明、255 不透明；默认 255。 */;
 
+    /**
+     * @brief 创建不透明黑色。
+     */
     Color() = default;
+    /**
+     * @brief 按通道创建颜色。
+     * @param r_ 红通道，0..255。
+     * @param g_ 绿通道，0..255。
+     * @param b_ 蓝通道，0..255。
+     * @param a_ 不透明度，默认 255。
+     */
     Color(uint8_t r_, uint8_t g_, uint8_t b_, uint8_t a_ = 255) : r(r_), g(g_), b(b_), a(a_) {}
 
     // 0xRRGGBB
+    /**
+     * @brief 从 0xRRGGBB 创建颜色。
+     * @param rgb 低 24 位依次为红、绿、蓝通道。
+     * @param alpha 不透明度，默认 255。
+     * @return 生成的颜色。
+     */
     static Color hex(uint32_t rgb, uint8_t alpha = 255) {
         return Color(uint8_t(rgb >> 16), uint8_t(rgb >> 8), uint8_t(rgb), alpha);
     }
+    /**
+     * @brief 从整数通道创建颜色。
+     * @param r_ 红通道，应为 0..255。
+     * @param g_ 绿通道，应为 0..255。
+     * @param b_ 蓝通道，应为 0..255。
+     * @param a_ 不透明度，应为 0..255，默认 255。
+     * @return 生成的颜色。
+     * @note 参数直接转换为 uint8_t，不做范围钳制。
+     */
     static Color rgba(int r_, int g_, int b_, int a_ = 255) {
         return Color(uint8_t(r_), uint8_t(g_), uint8_t(b_), uint8_t(a_));
     }
     // 全透明，也叫"未设置"哨兵 —— Style 里用它表示"沿用主题默认值"
+    /**
+     * @brief 创建透明的“未设置”哨兵。
+     * @return RGBA 全 0。
+     * @note Style 将 alpha 为 0 的颜色视为沿用组件默认色。
+     */
     static Color none() { return Color(0, 0, 0, 0); }
+    /**
+     * @brief 创建不透明白色。
+     * @return RGB 为 255，alpha 为 255。
+     */
     static Color white() { return Color(255, 255, 255); }
+    /**
+     * @brief 创建不透明黑色。
+     * @return RGB 为 0，alpha 为 255。
+     */
     static Color black() { return Color(0, 0, 0); }
+    /**
+     * @brief 创建全透明黑色。
+     * @return RGBA 全 0，与 none() 数值相同。
+     */
     static Color transparent() { return Color(0, 0, 0, 0); }
 
+    /**
+     * @brief 判断颜色是否被视为透明哨兵。
+     * @return alpha 为 0 时为 true；不检查 RGB。
+     */
     bool is_none() const { return a == 0; }
 
+    /**
+     * @brief 替换 alpha，保留 RGB。
+     * @param alpha 新不透明度，0..255。
+     * @return 修改后的副本，不改变原色。
+     */
     Color with_alpha(uint8_t alpha) const { return Color(r, g, b, alpha); }
     // 按倍率缩放当前 alpha（0..1）—— 名字刻意与 with_alpha 区分，避免 int 实参二义
+    /**
+     * @brief 按倍率缩放现有 alpha。
+     * @param factor 不透明度倍率；结果钳制到 0..255。
+     * @return 保留 RGB 的颜色副本。
+     */
     Color scaled_alpha(float factor) const {
         float v = float(a) * factor;
         if (v < 0.0f) v = 0.0f;
@@ -103,12 +206,23 @@ struct Color {
         return Color(r, g, b, uint8_t(v + 0.5f));
     }
     // alpha 直接给 0..255
+    /**
+     * @brief 用整数设置 alpha 并钳制范围。
+     * @param value 新不透明度；小于 0 按 0，大于 255 按 255。
+     * @return 修改后的颜色副本。
+     */
     Color alpha255(int value) const {
         int v = value < 0 ? 0 : (value > 255 ? 255 : value);
         return Color(r, g, b, uint8_t(v));
     }
 
     // t=0 返回自身，t=1 返回 other
+    /**
+     * @brief 对 RGBA 四通道进行线性插值。
+     * @param other 目标颜色。
+     * @param t 混合比例；不大于 0 返回自身，不小于 1 返回 other。
+     * @return 插值后的颜色。
+     */
     Color mix(const Color& other, float t) const {
         if (t <= 0.0f) return *this;
         if (t >= 1.0f) return other;
@@ -118,17 +232,34 @@ struct Color {
                      uint8_t(b * inv + other.b * t + 0.5f),
                      uint8_t(a * inv + other.a * t + 0.5f));
     }
+    /**
+     * @brief 将 RGB 向白色靠近，保留 alpha。
+     * @param amount 提亮比例，调用方应保证在 0..1。
+     * @return 提亮后的副本。
+     * @note 不钳制 amount；不进行线性光空间转换。
+     */
     Color lighten(float amount) const {
         return Color(uint8_t(r + (255 - r) * amount + 0.5f),
                      uint8_t(g + (255 - g) * amount + 0.5f),
                      uint8_t(b + (255 - b) * amount + 0.5f), a);
     }
+    /**
+     * @brief 按比例降低 RGB，保留 alpha。
+     * @param amount 变暗比例，调用方应保证在 0..1。
+     * @return 变暗后的副本。
+     * @note 不钳制 amount。
+     */
     Color darken(float amount) const {
         return Color(uint8_t(r * (1.0f - amount) + 0.5f),
                      uint8_t(g * (1.0f - amount) + 0.5f),
                      uint8_t(b * (1.0f - amount) + 0.5f), a);
     }
     // 将本色合成到不透明 base 上；半透明颜色判断前景对比度前应先合成。
+    /**
+     * @brief 将自身合成到不透明底色上。
+     * @param base 不透明底色；其 alpha 不参与合成。
+     * @return alpha 固定为 255 的合成色。
+     */
     Color over(const Color& base) const {
         if (a == 255) return *this;
         const float t = float(a) / 255.0f;
@@ -140,21 +271,63 @@ struct Color {
 
     // 感知亮度 0..1，用于自动判断该配深色还是浅色前景
     // 注意：不含 alpha。半透明色要先 over(底色) 再量（见上）。
+    /**
+     * @brief 计算 RGB 的加权亮度。
+     * @return 约在 0..1 的亮度，不计 alpha。
+     * @note 半透明颜色需先 over() 到实际底色，才适合比较可读性。
+     */
     float luminance() const {
         return (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255.0f;
     }
+    /**
+     * @brief 打包 RGB 为 0xRRGGBB。
+     * @return 不包含 alpha 的低 24 位颜色。
+     */
     uint32_t rgb24() const { return (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b); }
 
+    /**
+     * @brief 逐通道比较颜色。
+     * @param o 待比较颜色。
+     * @return RGBA 全部相等时为 true。
+     */
     bool operator==(const Color& o) const { return r == o.r && g == o.g && b == o.b && a == o.a; }
+    /**
+     * @brief 判断颜色是否存在不同通道。
+     * @param o 待比较颜色。
+     * @return 至少一个 RGBA 通道不同时为 true。
+     */
     bool operator!=(const Color& o) const { return !(*this == o); }
 };
 
 // 解码后的 RGBA 像素（非预乘 alpha）；加载一次，跨帧复用。
+/**
+ * @brief 拥有解码后 RGBA 像素的图像值；加载后可跨帧复用。
+ */
 struct Image {
-    int width = 0, height = 0;
+    int width = 0 /**< @brief 像素宽度，默认 0；不是逻辑尺寸。 */, height = 0 /**< @brief 像素高度，默认 0；不是逻辑尺寸。 */;
+    /**
+     * @brief 按行存储的非预乘 RGBA8 数据，长度须为 width × height × 4。
+     */
     std::vector<uint8_t> pixels;
+    /**
+     * @brief 从文件解码图像。
+     * @param path UTF-8 文件路径；支持的格式由平台解码器决定。
+     * @param error 可选错误输出，默认 nullptr。
+     * @return 加载成功为 true，失败为 false。
+     * @note 图像尺寸和像素数量受 valid() 的边界限制；GIF 只加载首帧。
+     */
     bool load(const std::string& path, std::string* error = nullptr);
+    /**
+     * @brief 从当前 Windows 模块的资源加载图像。
+     * @param resource_id 图像资源的整数 ID。
+     * @param error 可选错误输出，默认 nullptr。
+     * @return 加载成功为 true；不支持资源加载的平台返回 false。
+     */
     bool load_resource(int resource_id, std::string* error = nullptr);
+    /**
+     * @brief 检查尺寸与像素数组是否构成受支持的 RGBA 图像。
+     * @return 每边在 1..16384、总像素不超过 67108864 且数组长度精确匹配时为 true。
+     */
     bool valid() const {
         return width > 0 && height > 0 && width <= 16384 && height <= 16384 &&
                uint64_t(width) * uint64_t(height) <= 67108864u &&
@@ -162,49 +335,172 @@ struct Image {
     }
 };
 
-/** @brief 当前可执行文件的 UTF-8 目录，含末尾分隔符；无法取得时返回空字符串。
+/**
+ * @brief 取得当前可执行文件所在目录。
+ * @return UTF-8 目录路径，含末尾分隔符；无法取得时返回空字符串。
  */
 std::string executable_directory();
 
+/**
+ * @brief 逻辑坐标或二维尺寸；默认两分量为 0。
+ */
 struct Vec2 {
-    float x = 0, y = 0;
+    float x = 0 /**< @brief 横向分量，默认 0。 */, y = 0 /**< @brief 纵向分量，默认 0。 */;
+    /**
+     * @brief 创建零向量。
+     */
     Vec2() = default;
+    /**
+     * @brief 创建二维值。
+     * @param x_ 横向分量。
+     * @param y_ 纵向分量。
+     */
     Vec2(float x_, float y_) : x(x_), y(y_) {}
+    /**
+     * @brief 按分量相加。
+     * @param o 另一向量。
+     * @return 新的和向量，不修改自身。
+     */
     Vec2 operator+(const Vec2& o) const { return Vec2(x + o.x, y + o.y); }
+    /**
+     * @brief 按分量相减。
+     * @param o 另一向量。
+     * @return 新的差向量，不修改自身。
+     */
     Vec2 operator-(const Vec2& o) const { return Vec2(x - o.x, y - o.y); }
+    /**
+     * @brief 将两分量乘以同一系数。
+     * @param s 缩放系数。
+     * @return 缩放后的新向量。
+     */
     Vec2 operator*(float s) const { return Vec2(x * s, y * s); }
 };
 
+/**
+ * @brief 左上角加宽高的逻辑矩形；构造和几何变换不自动校验或钳制尺寸。
+ */
 struct Rect {
-    float x = 0, y = 0, w = 0, h = 0;
+    float x = 0 /**< @brief 左边位置，默认 0。 */, y = 0 /**< @brief 顶边位置，默认 0。 */, w = 0 /**< @brief 宽度，默认 0；小于等于 0 视为空。 */, h = 0 /**< @brief 高度，默认 0；小于等于 0 视为空。 */;
 
+    /**
+     * @brief 创建原点处的空矩形。
+     */
     Rect() = default;
+    /**
+     * @brief 由左上角与尺寸创建矩形。
+     * @param x_ 左边位置。
+     * @param y_ 顶边位置。
+     * @param w_ 宽度，不自动钳制。
+     * @param h_ 高度，不自动钳制。
+     */
     Rect(float x_, float y_, float w_, float h_) : x(x_), y(y_), w(w_), h(h_) {}
+    /**
+     * @brief 由四条边创建矩形。
+     * @param l 左边。
+     * @param t 顶边。
+     * @param r 右边。
+     * @param b 底边。
+     * @return 宽高分别为 r-l、b-t 的矩形。
+     */
     static Rect from_ltrb(float l, float t, float r, float b) { return Rect(l, t, r - l, b - t); }
+    /**
+     * @brief 以指定中心创建矩形。
+     * @param cx 水平中心。
+     * @param cy 垂直中心。
+     * @param w 宽度。
+     * @param h 高度。
+     * @return 居中后的矩形，不钳制尺寸。
+     */
     static Rect centered(float cx, float cy, float w, float h) {
         return Rect(cx - w * 0.5f, cy - h * 0.5f, w, h);
     }
 
+    /**
+     * @brief 读取左边位置。
+     * @return x。
+     */
     float left()   const { return x; }
+    /**
+     * @brief 读取顶边位置。
+     * @return y。
+     */
     float top()    const { return y; }
+    /**
+     * @brief 读取右边位置。
+     * @return x+w。
+     */
     float right()  const { return x + w; }
+    /**
+     * @brief 读取底边位置。
+     * @return y+h。
+     */
     float bottom() const { return y + h; }
+    /**
+     * @brief 读取水平中心。
+     * @return x+w/2。
+     */
     float cx()     const { return x + w * 0.5f; }
+    /**
+     * @brief 读取垂直中心。
+     * @return y+h/2。
+     */
     float cy()     const { return y + h * 0.5f; }
 
+    /**
+     * @brief 判断矩形是否没有正面积。
+     * @return 宽或高不大于 0 时为 true。
+     */
     bool empty() const { return w <= 0.0f || h <= 0.0f; }
+    /**
+     * @brief 判断点是否处于半开矩形内。
+     * @param px 点的横坐标。
+     * @param py 点的纵坐标。
+     * @return 包含左、上边界，但不包含右、下边界。
+     */
     bool contains(float px, float py) const {
         return px >= x && px < x + w && py >= y && py < y + h;
     }
+    /**
+     * @brief 判断二维点是否处于半开矩形内。
+     * @param p 待检查点。
+     * @return 等同于 contains(p.x, p.y)。
+     */
     bool contains(const Vec2& p) const { return contains(p.x, p.y); }
+    /**
+     * @brief 判断两个有效矩形是否有重叠区域。
+     * @param o 另一矩形，调用方应先排除空矩形。
+     * @return 边界仅相切时为 false。
+     */
     bool intersects(const Rect& o) const {
         return !(o.x >= right() || o.right() <= x || o.y >= bottom() || o.bottom() <= y);
     }
+    /**
+     * @brief 四边向内缩进相同距离。
+     * @param d 缩进量；负数向外扩张。
+     * @return 新矩形，不修改自身。
+     * @note 尺寸可能变为负值，不自动钳制。
+     */
     Rect inset(float d) const { return Rect(x + d, y + d, w - 2 * d, h - 2 * d); }
+    /**
+     * @brief 按水平和垂直距离缩进。
+     * @param dx 左右各缩进的距离。
+     * @param dy 上下各缩进的距离。
+     * @return 新矩形，尺寸不自动钳制。
+     */
     Rect inset(float dx, float dy) const { return Rect(x + dx, y + dy, w - 2 * dx, h - 2 * dy); }
     // 向外扩张，等价于 inset(-d)。
+    /**
+     * @brief 向外扩张四边。
+     * @param d 每边扩张量；负数向内收缩。
+     * @return 等同于 inset(-d) 的新矩形。
+     */
     Rect outset(float d) const { return Rect(x - d, y - d, w + 2 * d, h + 2 * d); }
     // 交集；不重叠的维度归零，结果满足 empty()。
+    /**
+     * @brief 求两矩形的交集。
+     * @param o 另一矩形。
+     * @return 不相交的维度归零，结果可用 empty() 判断。
+     */
     Rect intersect(const Rect& o) const {
         const float x0 = x > o.x ? x : o.x;
         const float y0 = y > o.y ? y : o.y;
@@ -213,46 +509,118 @@ struct Rect {
         return Rect(x0, y0, x1 > x0 ? x1 - x0 : 0.0f, y1 > y0 ? y1 - y0 : 0.0f);
     }
     // 在当前矩形内居中指定尺寸的子矩形，不修改自身。
+    /**
+     * @brief 在当前矩形内垂直居中指定高度。
+     * @param h_ 子矩形高度。
+     * @return 保留原 x、w 的新矩形；允许超出原区域。
+     */
     Rect center_y(float h_) const { return Rect(x, y + (h - h_) * 0.5f, w, h_); }
+    /**
+     * @brief 在当前矩形内水平居中指定宽度。
+     * @param w_ 子矩形宽度。
+     * @return 保留原 y、h 的新矩形；允许超出原区域。
+     */
     Rect center_x(float w_) const { return Rect(x + (w - w_) * 0.5f, y, w_, h); }
+    /**
+     * @brief 在当前矩形内居中指定尺寸。
+     * @param w_ 子矩形宽度。
+     * @param h_ 子矩形高度。
+     * @return 新矩形，不自动限制到父区域。
+     */
     Rect center(float w_, float h_) const { return Rect(x + (w - w_) * 0.5f, y + (h - h_) * 0.5f, w_, h_); }
 
+    /**
+     * @brief 按两个分量平移。
+     * @param dx 水平偏移。
+     * @param dy 垂直偏移。
+     * @return 尺寸不变的新矩形。
+     */
     Rect offset(float dx, float dy) const { return Rect(x + dx, y + dy, w, h); }
+    /**
+     * @brief 按向量平移。
+     * @param d 平移向量。
+     * @return 尺寸不变的新矩形。
+     */
     Rect offset(const Vec2& d) const { return Rect(x + d.x, y + d.y, w, h); }
+    /**
+     * @brief 等距向外扩张。
+     * @param d 每边扩张量。
+     * @return 等同于 inset(-d)，不修改自身。
+     */
     Rect expand(float d) const { return inset(-d); }
     // 返回切下的条带，并从自身移除对应区域。
+    /**
+     * @brief 从左侧切下一条带，并修改当前矩形。
+     * @param amount 条带厚度；应在 0 与当前宽度之间。
+     * @return 切下的条带。
+     * @note 不自动钳制，越界厚度会使剩余矩形尺寸为负。
+     */
     Rect cut_left(float amount) { Rect r(x, y, amount, h); x += amount; w -= amount; return r; }
+    /**
+     * @brief 从右侧切下一条带，并修改当前矩形。
+     * @param amount 条带厚度；应在 0 与当前宽度之间。
+     * @return 切下的条带。
+     * @note 不自动钳制，越界厚度会使剩余矩形尺寸为负。
+     */
     Rect cut_right(float amount) { w -= amount; return Rect(x + w, y, amount, h); }
+    /**
+     * @brief 从顶部切下一条带，并修改当前矩形。
+     * @param amount 条带厚度；应在 0 与当前高度之间。
+     * @return 切下的条带。
+     * @note 不自动钳制，越界厚度会使剩余矩形尺寸为负。
+     */
     Rect cut_top(float amount) { Rect r(x, y, w, amount); y += amount; h -= amount; return r; }
+    /**
+     * @brief 从底部切下一条带，并修改当前矩形。
+     * @param amount 条带厚度；应在 0 与当前高度之间。
+     * @return 切下的条带。
+     * @note 不自动钳制，越界厚度会使剩余矩形尺寸为负。
+     */
     Rect cut_bottom(float amount) { h -= amount; return Rect(x, y + h, w, amount); }
 };
 
-enum class Align  { Left, Center, Right };
-enum class VAlign { Top, Middle, Bottom };
+/**
+ * @brief 文字的水平对齐方式。
+ */
+enum class Align  { Left /**< @brief 左对齐。 */, Center /**< @brief 水平居中。 */, Right /**< @brief 右对齐。 */ };
+/**
+ * @brief 文字的垂直对齐方式。
+ */
+enum class VAlign { Top /**< @brief 顶对齐。 */, Middle /**< @brief 垂直居中。 */, Bottom /**< @brief 底对齐。 */ };
 
 // 鼠标光标形状
-enum class Cursor { Arrow, Hand, IBeam, ResizeH, ResizeV, Text };
+/**
+ * @brief 指针形状提示，由平台映射为系统光标。
+ */
+enum class Cursor { Arrow /**< @brief 普通指针。 */, Hand /**< @brief 可点击目标的手形。 */, IBeam /**< @brief 文字插入光标。 */, ResizeH /**< @brief 水平调整尺寸。 */, ResizeV /**< @brief 垂直调整尺寸。 */, Text /**< @brief 文本选择光标。 */ };
 
-/** @brief 系统符号：Windows 使用 Segoe Fluent Icons，macOS 使用 SF Symbols。 */
+/**
+ * @brief 平台系统图标的语义标识。
+ * @note Windows 使用 Segoe Fluent Icons，macOS 使用 SF Symbols；绘制失败可由 system_icon() 返回值判断。
+ */
 enum class SystemIcon {
-    Pointer, Text, Toggle, Slider, Segment, Menu, Calendar, Palette, Bell, Table,
-    Chart, Loader, Card, Navigation, List, Copy, Star, More, Upload, Download,
-    Edit, Trash, Prev, Next, Moon, Sun, Auto, Close, Eye, Plus, Folder,
-    Search, ChevronDown, ChevronUp, Check, Minus, Settings, Network, Image, Info, Warning, People,
-    Play, Pause, PreviousTrack, NextTrack, Shuffle, RepeatOne, RepeatAll, Timer, Count
+    Pointer /**< @brief 指针与选择。 */, Text /**< @brief 文本。 */, Toggle /**< @brief 开关。 */, Slider /**< @brief 滑杆。 */, Segment /**< @brief 分段选择。 */, Menu /**< @brief 菜单。 */, Calendar /**< @brief 日历。 */, Palette /**< @brief 调色。 */, Bell /**< @brief 通知。 */, Table /**< @brief 表格。 */,
+    Chart /**< @brief 图表。 */, Loader /**< @brief 加载。 */, Card /**< @brief 卡片。 */, Navigation /**< @brief 导航。 */, List /**< @brief 列表。 */, Copy /**< @brief 复制。 */, Star /**< @brief 收藏与星标。 */, More /**< @brief 更多操作。 */, Upload /**< @brief 上传。 */, Download /**< @brief 下载。 */,
+    Edit /**< @brief 编辑。 */, Trash /**< @brief 删除。 */, Prev /**< @brief 向前导航。 */, Next /**< @brief 向后导航。 */, Moon /**< @brief 深色外观。 */, Sun /**< @brief 浅色外观。 */, Auto /**< @brief 自动外观。 */, Close /**< @brief 关闭。 */, Eye /**< @brief 显示内容。 */, Plus /**< @brief 添加。 */, Folder /**< @brief 文件夹。 */,
+    Search /**< @brief 搜索。 */, ChevronDown /**< @brief 展开或向下。 */, ChevronUp /**< @brief 收起或向上。 */, Check /**< @brief 勾选。 */, Minus /**< @brief 移除或减少。 */, Settings /**< @brief 设置。 */, Network /**< @brief 网络。 */, Image /**< @brief 图像。 */, Info /**< @brief 信息。 */, Warning /**< @brief 警告。 */, People /**< @brief 用户或群组。 */,
+    Play /**< @brief 播放。 */, Pause /**< @brief 暂停。 */, PreviousTrack /**< @brief 上一首。 */, NextTrack /**< @brief 下一首。 */, Shuffle /**< @brief 随机播放。 */, RepeatOne /**< @brief 单曲循环。 */, RepeatAll /**< @brief 列表循环。 */, Timer /**< @brief 计时。 */, Count /**< @brief 数量哨兵，不是可绘制图标。 */
 };
 
 // 键盘修饰键 / 常用键位（与平台无关的抽象码）
+/**
+ * @brief 跨平台特殊键码；字母和数字使用其大写 ASCII 键码。
+ * @note 键状态数组下标必须在 [0, KEY_COUNT)；字符输入应读取 Input::text_input，不能从键码还原文本。
+ */
 enum Key {
-    KEY_NONE = 0,
-    KEY_BACKSPACE = 8, KEY_TAB = 9, KEY_ENTER = 13, KEY_ESC = 27, KEY_SPACE = 32,
-    KEY_DELETE = 127,
-    KEY_LEFT = 0x1000, KEY_RIGHT, KEY_UP, KEY_DOWN,
-    KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN,
-    KEY_SHIFT, KEY_CTRL, KEY_ALT, KEY_SUPER,
-    KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
-    KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
-    KEY_COUNT
+    KEY_NONE = 0 /**< @brief 未识别的键。 */,
+    KEY_BACKSPACE = 8 /**< @brief 向前删除。 */, KEY_TAB = 9 /**< @brief 焦点遍历键。 */, KEY_ENTER = 13 /**< @brief 确认或换行键。 */, KEY_ESC = 27 /**< @brief 取消键。 */, KEY_SPACE = 32 /**< @brief 空格或激活键。 */,
+    KEY_DELETE = 127 /**< @brief 向后删除。 */,
+    KEY_LEFT = 0x1000 /**< @brief 左方向键。 */, KEY_RIGHT /**< @brief 右方向键。 */, KEY_UP /**< @brief 上方向键。 */, KEY_DOWN /**< @brief 下方向键。 */,
+    KEY_HOME /**< @brief 行首或起始位置。 */, KEY_END /**< @brief 行尾或末尾位置。 */, KEY_PAGEUP /**< @brief 向前翻页。 */, KEY_PAGEDOWN /**< @brief 向后翻页。 */,
+    KEY_SHIFT /**< @brief Shift 修饰键。 */, KEY_CTRL /**< @brief Ctrl 修饰键。 */, KEY_ALT /**< @brief Alt 修饰键。 */, KEY_SUPER /**< @brief Command / Windows 修饰键。 */,
+    KEY_F1 /**< @brief F1 功能键。 */, KEY_F2 /**< @brief F2 功能键。 */, KEY_F3 /**< @brief F3 功能键。 */, KEY_F4 /**< @brief F4 功能键。 */, KEY_F5 /**< @brief F5 功能键。 */, KEY_F6 /**< @brief F6 功能键。 */,
+    KEY_F7 /**< @brief F7 功能键。 */, KEY_F8 /**< @brief F8 功能键。 */, KEY_F9 /**< @brief F9 功能键。 */, KEY_F10 /**< @brief F10 功能键。 */, KEY_F11 /**< @brief F11 功能键。 */, KEY_F12 /**< @brief F12 功能键。 */,
+    KEY_COUNT /**< @brief 键状态数组的容量边界，不可用作下标。 */
 };
 
 // =============================================================================
@@ -263,53 +631,155 @@ enum Key {
 //
 //  设计资料与实现映射见 docs/macos27/README.md。
 // =============================================================================
+/**
+ * @brief 所有组件共享的语义颜色与尺寸；通常从 light() 或 dark() 创建完整配色。
+ */
 struct Theme {
     // ---- macOS 原生语义色 ----
+    /**
+     * @brief 强调色；使用 set_tint() 可同步依赖它的前景、焦点环与选中行。
+     */
     Color tint;                  // controlAccentColor（系统强调色，默认蓝）
+    /**
+     * @brief 强调色背景上的前景色。
+     */
     Color tint_foreground;       // 强调色上的文字（alternateSelectedControlText）
 
+    /**
+     * @brief 主要文字色。
+     */
     Color label;                 // labelColor        85% 前景
+    /**
+     * @brief 次级说明文字色。
+     */
     Color label2;                // secondaryLabelColor  50~55%
+    /**
+     * @brief 弱提示文字色。
+     */
     Color label3;                // tertiaryLabelColor   25%
+    /**
+     * @brief 更低强调层级的文字色。
+     */
     Color label4;                // quaternaryLabelColor 10%
 
+    /**
+     * @brief 分隔线颜色。
+     */
     Color separator;             // separatorColor    10%
+    /**
+     * @brief 窗口背景色；is_dark() 以此亮度判断外观。
+     */
     Color window_bg;             // windowBackgroundColor
+    /**
+     * @brief 表格、浏览区等控件的大面积背景色。
+     */
     Color control_bg;            // controlBackgroundColor（表格/浏览器等大面）
+    /**
+     * @brief 侧栏背景色。
+     */
     Color sidebar_bg;            // 侧边栏材质（本库不做玻璃，取不透明等价色）
 
+    /**
+     * @brief 最低强调层级的文字色。
+     */
     Color label5;                // quinaryLabelColor   5%
 
     // 控件表面的半透明填充 —— Apple 的 Fills - Opaque 五级（10 / 8 / 5 / 3 / 2%）
     // 标准按钮面 = fill（10%），悬停/按下靠往上叠一层 fill3 / fill4，
     // 这样任意底色上都成立，和系统控件的行为一致。
+    /**
+     * @brief 主要控件填充色。
+     */
     Color fill;                  // Fills - Opaque/Primary   10%
+    /**
+     * @brief 第二级填充色。
+     */
     Color fill2;                 // Secondary                 8%
+    /**
+     * @brief 第三级填充色。
+     */
     Color fill3;                 // Tertiary                  5%
+    /**
+     * @brief 第四级填充色。
+     */
     Color fill4;                 // Quaternary                3%
+    /**
+     * @brief 第五级填充色。
+     */
     Color fill5;                 // Quinary                   2%
+    /**
+     * @brief 悬停填充色。
+     */
     Color fill_hover;
+    /**
+     * @brief 按下填充色。
+     */
     Color fill_press;
+    /**
+     * @brief 进度条和滑杆的轨道色。
+     */
     Color track;                 // 进度条/滑块轨道
+    /**
+     * @brief 面板和浮层的阴影色。
+     */
     Color shadow_color;          // 弹层投影
 
     // ---- 其余系统面 ----
+    /**
+     * @brief 标题区域背景色。
+     */
     Color title_bg;              // 标题栏（Materials - Controls/Title Bar）
+    /**
+     * @brief 弹出面板背景色。
+     */
     Color popover_bg;            // 弹层底（Materials/Thick）
+    /**
+     * @brief 悬停提示背景色。
+     */
     Color tooltip_bg;            // 气泡底
+    /**
+     * @brief 悬停提示描边色。
+     */
     Color tooltip_stroke;        // 气泡内描边（暗色才有）
+    /**
+     * @brief 滚动条滑块色。
+     */
     Color scrollbar;             // 滚动条滑块
+    /**
+     * @brief 激活状态的选中行底色。
+     */
     Color table_sel;             // 表格选中行（Active）
+    /**
+     * @brief 失焦状态的选中行底色。
+     */
     Color table_sel_inactive;    // 表格选中行（失焦）
+    /**
+     * @brief 表格交替行底色。
+     */
     Color row_alt;               // 表格隔行底色
+    /**
+     * @brief 模态遮罩的语义颜色。
+     */
     Color overlay;               // 模态遮罩
 
     // ---- 强调色板（macOS 27 Accents 变量集）----
-    Color blue, red, orange, yellow, green, mint, teal, cyan, indigo, purple, pink, brown, gray;
+    Color blue /**< @brief 蓝色语义色。 */, red /**< @brief 红色语义色。 */, orange /**< @brief 橙色语义色。 */, yellow /**< @brief 黄色语义色。 */, green /**< @brief 绿色语义色。 */, mint /**< @brief 薄荷色语义色。 */, teal /**< @brief 蓝绿色语义色。 */, cyan /**< @brief 青色语义色。 */, indigo /**< @brief 靛蓝语义色。 */, purple /**< @brief 紫色语义色。 */, pink /**< @brief 粉色语义色。 */, brown /**< @brief 棕色语义色。 */, gray /**< @brief 灰色语义色。 */;
 
+    /**
+     * @brief 分组卡片背景色。
+     */
     Color card_bg;               // 分组卡片表面
+    /**
+     * @brief 危险色背景上的文字色。
+     */
     Color on_red;                // 危险色上的文字
+    /**
+     * @brief 输入框边框色。
+     */
     Color input_border;
+    /**
+     * @brief 键盘焦点环颜色。
+     */
     Color focus_ring;
 
     // 度量 —— macOS 27 控件刻度（参考资料 Sizes 变量集，Medium 为默认档）
@@ -317,44 +787,112 @@ struct Theme {
     //   字号：macOS 正文 13pt（不是 iOS 的 17pt），行高 16 = size + 3
     //   控件高度：Global/Height = 16 / 20 / 24 / 28 / 36
     //   按钮内边距：水平 7/10/16/16/16，垂直 2/3/4/6/10
+    /**
+     * @brief 标准控件圆角半径，默认 6 个逻辑像素。
+     */
     float radius      = 6.0f;   // 标准控件圆角矩形（Medium）
+    /**
+     * @brief 小控件圆角半径，默认 4。
+     */
     float radius_sm   = 4.0f;   // 小徽标 / 迷你控件（Mini 4、Small 5、Medium 6）
+    /**
+     * @brief 面板和菜单圆角半径，默认 10。
+     */
     float radius_lg   = 10.0f;  // 面板 / 菜单 / 弹层（同心 = 父半径 − 内边距）
+    /**
+     * @brief 分组与工作表圆角半径，默认 12。
+     */
     float radius_xl   = 12.0f;  // Group Box / Sheet（Figma 的 Group Box 是 r12）
+    /**
+     * @brief 胶囊形圆角请求值，默认 9999；绘制时按几何尺寸处理。
+     */
     float radius_full = 9999.0f;
 
+    /**
+     * @brief 默认正文字号，默认 13 个逻辑像素。
+     */
     float font_size   = 13.0f;  // Body
+    /**
+     * @brief 主题行高度量，默认 16；实际文本行高应使用 Ui::line_height() 测量。
+     */
     float line_height = 16.0f;
 
+    /**
+     * @brief 主题水平内边距，默认 16；各控件可有自身默认。
+     */
     float pad_x       = 16.0f;  // Button/Padding - Horizontal (Medium)
+    /**
+     * @brief 主题垂直内边距，默认 4；各控件可有自身默认。
+     */
     float pad_y       = 4.0f;   // Button/Vertical Padding (Medium)
 
     // 5 档控制尺寸（Mini / Small / Medium / Large / XL），组件按尺寸查表用。
     // 下标 0=mini 1=small 2=medium 3=large 4=xl
+    /**
+     * @brief Mini、Small、Medium、Large、XL 五档高度，默认 16/20/24/28/36。
+     */
     float size_h[5]     = {16.0f, 20.0f, 24.0f, 28.0f, 36.0f};
+    /**
+     * @brief 五档圆角半径，默认 4/5/6/7/9。
+     */
     float size_radius[5]= {4.0f, 5.0f, 6.0f, 7.0f, 9.0f};
+    /**
+     * @brief 五档字号，默认 10/11/13/13/13。
+     */
     float size_font[5]  = {10.0f, 11.0f, 13.0f, 13.0f, 13.0f};
+    /**
+     * @brief 五档行高，默认 13/14/16/16/16。
+     */
     float size_line[5]  = {13.0f, 14.0f, 16.0f, 16.0f, 16.0f};
+    /**
+     * @brief 五档水平内边距，默认 7/10/16/16/16。
+     */
     float size_padx[5]  = {7.0f, 10.0f, 16.0f, 16.0f, 16.0f};
+    /**
+     * @brief 五档垂直内边距，默认 2/3/4/6/10。
+     */
     float size_pady[5]  = {2.0f, 3.0f, 4.0f, 6.0f, 10.0f};
 
     // 连续圆角强度（Apple / Figma cornerSmoothing）。0 = 纯圆弧，1 = 最"方"的连续圆角。
     // macOS 的控件、面板、菜单一律 0.6 —— 这一项不改，色值全对也还是 Web 味。
+    /**
+     * @brief 连续圆角强度，使用 0..1，默认 0.6；0 为圆弧圆角。
+     */
     float corner_smoothing = 0.6f;
 
     // 凹槽底（Segmented 轨道、输入框内壁）：浅色下压一层 8% 黑，深色下必须换
     // 8% 白 —— 深色窗口本身已经接近纯黑，再压黑等于什么都没画，控件会"消失"。
+    /**
+     * @brief 取得与当前明暗外观适配的凹槽底色。
+     * @return 深色外观为低透明度白色，浅色外观为低透明度黑色。
+     */
     Color track_well() const {
         return window_bg.luminance() < 0.5f ? Color(255, 255, 255, 20) : Color(0, 0, 0, 20);
     }
+    /**
+     * @brief 以窗口背景亮度判断是否为深色外观。
+     * @return window_bg.luminance() 小于 0.5 时为 true。
+     */
     bool is_dark() const { return window_bg.luminance() < 0.5f; }
 
+    /**
+     * @brief 比例字体家族；空串使用平台默认字体。
+     */
     std::string font_family;    // 空 = 用平台默认无衬线字体
+    /**
+     * @brief 等宽字体家族；空串使用平台默认等宽字体。
+     */
     std::string font_family_mono;
 
     // 值比较：Window::set_theme 用它判断"主题真的变了吗"。
     // 没有它，在帧回调里每帧调用 set_theme（很自然的写法：切主题后让本帧就用新配色）
     // 会无条件要帧 → 主循环再也回不到 WaitMessage → 空闲吃满一个核。
+    /**
+     * @brief 逐字段比较主题。
+     * @param o 另一主题。
+     * @return 所有语义色、尺寸、字体设置相等时为 true。
+     * @note 浮点字段使用精确比较，用于避免重复 set_theme() 引发更新。
+     */
     bool same_as(const Theme& o) const {
         auto ceq = [](const Color& a, const Color& b) {
             return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
@@ -396,6 +934,12 @@ struct Theme {
 
     // 同步强调色、前景、焦点环和选中行。
     // 由应用保存选择，再对当前 light()/dark() 主题调用，避免外观切换丢失强调色。
+    /**
+     * @brief 设置强调色并同步相关语义色。
+     * @param color 新的强调色。
+     * @return 当前主题自身，支持链式调用。
+     * @note 同步 tint、tint_foreground、focus_ring 和 table_sel；切换外观后须对新主题重新应用。
+     */
     Theme& set_tint(const Color& color) {
         tint = color;
         tint_foreground = color.luminance() > 0.55f ? Color(0, 0, 0, 217) : Color::white();
@@ -405,8 +949,16 @@ struct Theme {
     }
 
     // 浅色：窗口底 #FFFFFF，文字 85% 黑，强调色蓝
+    /**
+     * @brief 创建完整浅色主题。
+     * @return 默认蓝色强调、浅色背景的主题值。
+     */
     static Theme light();
     // 深色：窗口底 #1E1E1E，文字 85% 白
+    /**
+     * @brief 创建完整深色主题。
+     * @return 默认蓝色强调、深色背景的主题值。
+     */
     static Theme dark();
 };
 
@@ -415,135 +967,444 @@ struct Theme {
 //    每种组件会读取它关心的字段；未被设置的字段（Color::none / 负数值）
 //    表示"沿用主题默认"。
 // =============================================================================
+/**
+ * @brief 一次组件调用的可选修饰；仅组件实际读取的属性生效，链式方法返回自身。
+ */
 struct Style {
     // --- 通用外观 ---
+    /**
+     * @brief 背景色；默认 none()，由组件选择默认背景。
+     */
     Color bg      = Color::none();
+    /**
+     * @brief 前景色；默认 none()，由组件选择默认文字或图标色。
+     */
     Color fg      = Color::none();
+    /**
+     * @brief 边框颜色；默认 none()，是否采用主题边框由组件决定。
+     */
     Color border_color = Color::none();
+    /**
+     * @brief 描边宽度；默认 -1，交由组件处理其默认边框。
+     */
     float border_width = -1.0f;   // <0 = 不描边（除非组件自身有默认描边）
+    /**
+     * @brief 圆角半径；默认 -1，使用组件默认圆角。
+     */
     float radius  = -1.0f;
+    /**
+     * @brief 水平内边距；默认 -1，使用组件默认值，并非所有组件读取此字段。
+     */
     float pad_x   = -1.0f;
+    /**
+     * @brief 垂直内边距；默认 -1，使用组件默认值。
+     */
     float pad_y   = -1.0f;
+    /**
+     * @brief 字号；默认 -1，使用组件默认字号，单位为逻辑像素。
+     */
     float font_size = -1.0f;
+    /**
+     * @brief 字重；默认 -1，使用组件默认；通常使用 100..900。
+     */
     int   font_weight = -1;       // 100..900, -1 = 默认；>=600 走粗体
+    /**
+     * @brief 斜体请求，默认 false；由实际文本绘制路径决定是否支持。
+     */
     bool  italic  = false;
+    /**
+     * @brief 单行输入的掩码开关，默认 false；只影响显示，不加密原字符串。
+     */
     bool  password = false;      // 单行输入以圆点显示，编辑值保持原文
+    /**
+     * @brief 禁用交互，默认 false；组件自行绘制禁用外观。
+     */
     bool  disabled = false;
-    /** @brief menu/select/popover 是否显示下拉指示箭头；纯图标触发器可关闭。 */
-    bool  show_indicator = true;
 
     // --- 组件语义变体 ---
-    enum Variant { Default, Secondary, Outline, Ghost, Destructive, Link, Standard };
+    /**
+     * @brief 组件语义外观的选择；并非每个组件支持全部变体。
+     */
+    enum Variant { Default /**< @brief 强调主操作。 */, Secondary /**< @brief 次要操作。 */, Outline /**< @brief 描边外观。 */, Ghost /**< @brief 轻量透明外观。 */, Destructive /**< @brief 危险操作。 */, Link /**< @brief 链接式外观。 */, Standard /**< @brief 中性实心外观。 */ };
+    /**
+     * @brief 组件语义变体；默认 -1，由组件选择。
+     */
     int variant = -1;             // -1 = 由组件决定默认变体
 
     // --- 文本 ---
+    /**
+     * @brief 文本水平对齐，默认 Left；组件可在未显式指定时使用自身默认。
+     */
     Align  align  = Align::Left;
+    /**
+     * @brief 文本垂直对齐，默认 Middle；组件可在未显式指定时使用自身默认。
+     */
     VAlign valign = VAlign::Middle;
+    /**
+     * @brief 是否显式指定水平对齐；链式对齐方法自动设置。
+     */
     bool   align_set  = false;    // 区分"用户显式指定"与"组件的默认值"
+    /**
+     * @brief 是否显式指定垂直对齐；链式对齐方法自动设置。
+     */
     bool   valign_set = false;
+    /**
+     * @brief 次要前景色请求，默认 false；显式 fg 通常优先。
+     */
     bool   muted  = false;        // 用 muted_foreground 作为前景色
+    /**
+     * @brief 输入值为空时的 UTF-8 提示文本；默认空串。
+     */
     std::string placeholder;      // input 用
     // 多行：`\n` 永远生效；wrap = true 时再按 box 宽度自动折行。
     // 折行规则：CJK 逐字断，西文优先退到最近的空格 —— 没有空格才硬断。
+    /**
+     * @brief 按宽度软换行，默认 false；显式换行符始终分行。
+     */
     bool  wrap = false;
+    /**
+     * @brief 附加行间距，默认 0；不改变字体自身行高。
+     */
     float line_gap = 0.0f;        // 行距附加量（0 = 直接用字体的 line_height）
 
     // spinner 可显式持续播放；skeleton 开启后仍仅在悬停时播放。
+    /**
+     * @brief 动画请求，默认 false；spinner 可持续，skeleton 仅悬停播放。
+     */
     bool  animated = false;
 
     // 行底线：列表里相邻的 item 之间画一条 1px 分隔线（macOS 的 source list /
     // 表格行都有，但菜单和单独一张卡片没有）。默认关，由调用方点名要。
+    /**
+     * @brief 列表行底部分隔线开关，默认 false。
+     */
     bool  row_sep = false;
 
     // 背景材质的模糊半径（逻辑像素，-1 = 组件默认）；不模拟折射或色散。
+    /**
+     * @brief 背景模糊半径，默认 -1 使用组件默认；只对读取此字段的材质组件生效。
+     */
     float blur_radius = -1.0f;
 
     // --- 交互 ---
+    /**
+     * @brief 按压时的绘制缩放，默认 1 不缩放；按钮在 0..1 内的值生效。
+     */
     float press_scale = 1.0f;     // 按压缩放，1.0 = 不缩放
+    /**
+     * @brief 稳定控件身份，默认 0 使用组件自动身份；非零值须在当前 Ui/状态作用域内唯一。
+     */
     uint64_t identity = 0;        // 非零稳定身份，在本 Ui / state_scope 内唯一，与坐标无关
 
     // -------- 链式修饰 --------
+    /**
+     * @brief 设置前景色。
+     * @param c 文字或图标色；none() 使用组件默认。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& color(const Color& c) { fg = c; return *this; }
+    /**
+     * @brief 设置背景色。
+     * @param c 填充色；none() 使用组件默认。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& background(const Color& c) { bg = c; return *this; }
+    /**
+     * @brief 设置描边宽度和颜色。
+     * @param w 逻辑线宽；正数请求描边。
+     * @param c 描边颜色。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 是否绘制边框由组件支持情况决定。
+     */
     Style& stroke(float w, const Color& c) { border_width = w; border_color = c; return *this; }
+    /**
+     * @brief 设置圆角半径。
+     * @param r 逻辑半径；负数使用组件默认。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& corner(float r) { radius = r; return *this; }
+    /**
+     * @brief 分别设置水平、垂直内边距。
+     * @param x 左右内边距。
+     * @param y 上下内边距。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 仅读取内边距的组件生效。
+     */
     Style& padded(float x, float y) { pad_x = x; pad_y = y; return *this; }
+    /**
+     * @brief 设置统一内边距。
+     * @param v 同时赋给 pad_x、pad_y 的逻辑距离。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& padding(float v) { pad_x = v; pad_y = v; return *this; }
+    /**
+     * @brief 设置文本字号。
+     * @param size 正数为逻辑字号；非正数由组件选择默认值。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& font(float size) { font_size = size; return *this; }
     // 列表行之间画分隔线（见 row_sep 的注释）
+    /**
+     * @brief 启用支持此选项的列表行底部分隔线。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& row_lines() { row_sep = true; return *this; }
+    /**
+     * @brief 设置字重。
+     * @param w 通常为 100..900；负数使用组件默认。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 底层字体引擎可能按字体能力映射字重。
+     */
     Style& weight(int w) { font_weight = w; return *this; }
+    /**
+     * @brief 请求 700 字重。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& bold() { font_weight = 700; return *this; }
+    /**
+     * @brief 请求 600 字重。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& semi_bold() { font_weight = 600; return *this; }
+    /**
+     * @brief 请求 500 字重。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& medium() { font_weight = 500; return *this; }
+    /**
+     * @brief 请求 400 字重。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& normal_weight() { font_weight = 400; return *this; }
+    /**
+     * @brief 请求斜体文本。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只对支持斜体的文本路径生效。
+     */
     Style& italicized() { italic = true; return *this; }
+    /**
+     * @brief 显式设置文本左对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& left()   { align = Align::Left;   align_set = true; return *this; }
+    /**
+     * @brief 显式设置文本水平居中对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& center() { align = Align::Center; align_set = true; return *this; }
+    /**
+     * @brief 显式设置文本右对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& right()  { align = Align::Right;  align_set = true; return *this; }
+    /**
+     * @brief 显式设置文本顶对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& top()    { valign = VAlign::Top;    valign_set = true; return *this; }
+    /**
+     * @brief 显式设置文本垂直居中对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& middle() { valign = VAlign::Middle; valign_set = true; return *this; }
+    /**
+     * @brief 显式设置文本底对齐。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同时标记对齐已由调用方指定，覆盖组件对齐默认。
+     */
     Style& bottom() { valign = VAlign::Bottom; valign_set = true; return *this; }
+    /**
+     * @brief 请求次要文本色。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 显式设置前景色时通常以前景色为准。
+     */
     Style& muted_text() { muted = true; return *this; }
+    /**
+     * @brief 设置空输入值的提示文本。
+     * @param h UTF-8 占位文本；不会写入输入模型。
+     * @return 当前 Style 自身，可继续链式调用。
+     */
     Style& hint(const std::string& h) { placeholder = h; return *this; }
+    /**
+     * @brief 禁用组件交互。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 不改变应用保存的值；不同组件可有不同禁用外观。
+     */
     Style& off() { disabled = true; return *this; }
-    /** @brief 显式控制下拉指示箭头，不影响触发器命中、焦点或弹层行为。 */
-    Style& indicator(bool show) { show_indicator = show; return *this; }
+    /**
+     * @brief 切换单行输入的掩码显示。
+     * @param on 默认 true；false 恢复原文显示。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只隐藏画面，模型字符串仍为原文，不提供加密或安全内存。
+     */
     Style& secret(bool on = true) { password = on; return *this; }
+    /**
+     * @brief 设置按钮按下时的绘制缩放。
+     * @param s 0..1 内为缩小，默认 1 不缩放。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 不改变布局和命中区域；仅支持此属性的组件使用。
+     */
     Style& scale_on_press(float s) { press_scale = s; return *this; }
+    /**
+     * @brief 指定跨帧稳定的控件身份。
+     * @param value 非零 ID 在当前 Ui/状态作用域内唯一；0 恢复自动身份。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 同一模型持续使用相同 ID；不要将该 ID 当作原生窗口句柄。
+     */
     Style& id(uint64_t value) { identity = value; return *this; }
+    /**
+     * @brief 设置按文本区域宽度自动换行。
+     * @param v 默认 true；false 仅按显式换行符分行。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 不自动增高控件，须用 text_height() 测量并提供足够空间。
+     */
     Style& wrap_text(bool v = true) { wrap = v; return *this; }
+    /**
+     * @brief 设置多行文本的附加行间距。
+     * @param g 行间距增量，默认 0；调用方应避免使行步进非正。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 不会自动开启 wrap_text()。
+     */
     Style& line_spacing(float g) { line_gap = g; return *this; }
+    /**
+     * @brief 请求控件动画。
+     * @param v 默认 true；false 取消此样式的动画请求。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note spinner 开启持续播放；skeleton 开启后仍仅在悬停时播放。
+     */
     Style& animate(bool v = true) { animated = v; return *this; }
     // 玻璃面板的模糊半径（见 blur_radius）
+    /**
+     * @brief 设置材质的背景模糊半径。
+     * @param b 逻辑模糊半径；负数使用组件默认。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只处理已经绘制的背景，不模拟折射。
+     */
     Style& blur(float b) { blur_radius = b; return *this; }
 
     // 语义变体
+    /**
+     * @brief 选择主操作语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& primary()     { variant = Default;     return *this; }
-    /** @brief 中性实心按钮；Secondary 使用半透明填充。 */
+    /**
+     * @brief 选择中性实心语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& standard()    { variant = Standard;    return *this; }
+    /**
+     * @brief 选择次要语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& secondary()   { variant = Secondary;   return *this; }
+    /**
+     * @brief 选择描边语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& outline()     { variant = Outline;     return *this; }
+    /**
+     * @brief 选择轻量语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& ghost()       { variant = Ghost;       return *this; }
+    /**
+     * @brief 选择危险操作语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& destructive() { variant = Destructive; return *this; }
+    /**
+     * @brief 选择链接语义外观。
+     * @return 当前 Style 自身，可继续链式调用。
+     * @note 只设置 variant，不绘制，也不改变交互或应用数据。
+     */
     Style& link()        { variant = Link;        return *this; }
 };
 
-/** @brief 菜单的勾选状态与禁用项。 */
-struct MenuOptions {
-    /** @brief 当前勾选项，-1 不显示勾选列；空字符串项为分隔线。 */
-    int selected = -1;
-    /** @brief 不可点击的菜单项下标，可用于状态行及暂不可用的动作。 */
-    std::vector<int> disabled;
-};
-
-/** @brief 普通页签的可选关闭、状态标记及宽度限制；指针仅在 tabs 调用期间借用。 */
+/**
+ * @brief 普通页签的关闭请求、状态标记和宽度选项；指针仅在 tabs() 调用期间借用。
+ */
 struct TabOptions {
-    /** @brief 输出本帧请求关闭的索引，未请求时写入 -1；由调用方移除对应数据。 */
+    /**
+     * @brief 可选关闭请求输出，默认 nullptr；每次 tabs() 调用先写入 -1，关闭时写入零基索引。
+     * @note 调用方负责移除模型项并调整选中索引；指针须在调用期间有效。
+     */
     int* close_index = nullptr;
-    /** @brief 每项的状态色；缺少对应项或颜色为 none 时不画标记。 */
+    /**
+     * @brief 可选状态颜色数组，默认 nullptr；不足的项或 none() 不绘制状态标记。
+     * @note 数组仅在 tabs() 调用期间借用，不转移所有权。
+     */
     const std::vector<Color>* indicators = nullptr;
-    /** @brief 单项最大宽度，0 表示按文字自然宽度排列。 */
+    /**
+     * @brief 单项最大逻辑宽度，默认 0 表示按标签自然宽度；不是总页签栏宽度。
+     */
     float max_width = 0.0f;
 };
 
 // =============================================================================
 //  四、输入状态 —— 每帧刷新，立即模式读取它
 // =============================================================================
+/**
+ * @brief 由窗口每帧更新的输入快照；事件增量不应跨帧保存，键码使用 Key 常量。
+ */
 struct Input {
+    /**
+     * @brief 当前指针逻辑坐标；已除以 DPI 缩放。
+     */
     Vec2 mouse;                 // 逻辑坐标（已除以 DPI 缩放）
+    /**
+     * @brief 上一帧指针逻辑坐标。
+     */
     Vec2 mouse_prev;
+    /**
+     * @brief 本帧相对上一帧的指针逻辑位移。
+     */
     Vec2 mouse_delta;
+    /**
+     * @brief 本帧滚轮增量，向上为正，默认 0。
+     */
     float wheel = 0.0f;         // 本帧滚轮增量，向上为正
 
-    bool down[3]     = {false, false, false};   // 左中右是否按住
+    /**
+     * @brief 鼠标按住状态；下标 0/1/2 对应左/右/中键。
+     */
+    bool down[3]     = {false, false, false};   // 左右中是否按住
+    /**
+     * @brief 本帧鼠标按下事件；下标 0/1/2 对应左/右/中键。
+     */
     bool pressed[3]  = {false, false, false};   // 本帧按下
+    /**
+     * @brief 本帧鼠标释放事件；下标 0/1/2 对应左/右/中键。
+     */
     bool released[3] = {false, false, false};   // 本帧抬起
+    /**
+     * @brief 本帧是否收到双击事件，默认 false。
+     */
     bool double_click = false;
+    /**
+     * @brief 本帧点击计数；具体连续点击计数由平台提供。
+     */
     int  click_count = 0;
 
     // 键盘
+    /**
+     * @brief 键的当前按住状态，使用 [0, KEY_COUNT) 下标。
+     */
     bool key_down[KEY_COUNT] = {};
+    /**
+     * @brief 键的本帧首次按下事件；系统自动重复另记 key_repeat。
+     */
     bool key_pressed[KEY_COUNT] = {};
     // key_repeat：按住不放时系统自动重复触发的"再按一次"。
     //
@@ -554,26 +1415,67 @@ struct Input {
     //
     // 记**次数**而不是 bool：一帧里可能挤进好几次自动重复（帧掉到 20fps、系统重复
     // 率又高的时候），bool 会把这几次压成一次 —— 终端里就是"长按方向键偶尔少走一格"。
+    /**
+     * @brief 本帧系统重复按键次数；不含首次按下，单个元素最多计 255。
+     */
     unsigned char key_repeat[KEY_COUNT] = {};
     // 每个键**按下那一刻**的修饰键状态。为什么需要单独存：同一批消息里
     // Ctrl 的 WM_KEYUP 可能排在 WM_KEYDOWN('Z') 之后、但在这帧之前被处理掉，
     // 于是帧里读 ctrl() 已经是 false —— Ctrl+Z 就收不到了（实测快速按键必现）。
+    /**
+     * @brief 键首次按下时捕获的 Ctrl 状态；用 ctrl_of() 组合判断。
+     */
     bool key_ctrl[KEY_COUNT]  = {};
+    /**
+     * @brief 键首次按下时捕获的 Shift 状态；用 shift_of() 查询。
+     */
     bool key_shift[KEY_COUNT] = {};
+    /**
+     * @brief 键首次按下时捕获的 Alt 状态；用 alt_of() 组合判断。
+     */
     bool key_alt[KEY_COUNT]   = {};
+    /**
+     * @brief 本帧 UTF-8 文本提交；与键码分开，可能包含 Tab。
+     */
     std::string text_input;     // 本帧输入的 UTF-8 文本（多行编辑可能包含 Tab）
+    /**
+     * @brief 查询当前 Shift 修饰键是否按住。
+     * @return 当前 key_down 中对应修饰键的状态。
+     */
     bool shift() const { return key_down[KEY_SHIFT]; }
+    /**
+     * @brief 查询当前 Ctrl 修饰键是否按住。
+     * @return 当前 key_down 中对应修饰键的状态。
+     */
     bool ctrl()  const { return key_down[KEY_CTRL]; }
+    /**
+     * @brief 查询当前 Alt 修饰键是否按住。
+     * @return 当前 key_down 中对应修饰键的状态。
+     */
     bool alt()   const { return key_down[KEY_ALT]; }
+    /**
+     * @brief 查询当前 Command / Windows 修饰键是否按住。
+     * @return 当前 key_down 中对应修饰键的状态。
+     */
     bool super() const { return key_down[KEY_SUPER]; }
 
     // "这一帧这个键生效了吗" = 首次按下 或 按住后的自动重复。
     // 需要连发的场景（终端方向键、长按退格、游戏按键）用它；只该触发一次的
     // 场景（开关、提交）继续用 key_pressed[k]。
+    /**
+     * @brief 判断键是否有首次按下或自动重复。
+     * @param k 键码；越界时返回 false。
+     * @return key_pressed[k] 或 key_repeat[k] 非零时为 true。
+     */
     bool key_hit(int k) const { return k >= 0 && k < KEY_COUNT && (key_pressed[k] || key_repeat[k] > 0); }
 
     // 这一帧这个键总共应该生效几次（首按 1 次 + 本帧收到的自动重复次数）。
     // 终端方向键、退格这种"按几次就该发几次"的地方用它，别用 key_hit 循环。
+    /**
+     * @brief 取得键在本帧应执行的次数。
+     * @param k 键码；越界时返回 0。
+     * @return 首次按下计 1，再加系统自动重复次数。
+     */
     int key_times(int k) const {
         if (k < 0 || k >= KEY_COUNT) return 0;
         return (key_pressed[k] ? 1 : 0) + int(key_repeat[k]);
@@ -583,19 +1485,49 @@ struct Input {
     // 注意它**自带** key_pressed[k] 判定 —— 写成"key_pressed[k] && ctrl_of(k)"
     // 是多余的，而写成 ctrl_of(k) 单独用也不会误触发（曾经退回 live 状态，
     // 结果按住 Ctrl 的任意一帧都会当成按了 V，直接粘一段空剪贴板）。
+    /**
+     * @brief 判断本帧按键按下时是否带 Ctrl。
+     * @param k 键码，调用方须保证 0 <= k < KEY_COUNT。
+     * @return 首次按下且捕获的 Ctrl 为 true 时为 true。
+     * @note 不查询当前 Ctrl 状态，能识别同一消息批次中已释放的修饰键。
+     */
     bool ctrl_of(int k)  const { return key_pressed[k] && key_ctrl[k]; }
+    /**
+     * @brief 判断本帧按键按下时是否带 Alt。
+     * @param k 键码，调用方须保证 0 <= k < KEY_COUNT。
+     * @return 首次按下且捕获的 Alt 为 true 时为 true。
+     */
     bool alt_of(int k)   const { return key_pressed[k] && key_alt[k]; }
+    /**
+     * @brief 查询按键事件对应的 Shift 状态。
+     * @param k 键码，调用方须保证 0 <= k < KEY_COUNT。
+     * @return 首次按下时使用捕获值；无首次事件时使用当前 Shift 状态。
+     */
     bool shift_of(int k) const { return key_pressed[k] ? key_shift[k] : key_down[KEY_SHIFT]; }
+    /**
+     * @brief 判断本帧是否有携带 Ctrl 的首次按下事件。
+     * @return 任意 key_pressed 对应的 key_ctrl 为 true 时为 true。
+     */
     bool any_ctrl_key()  const {
         for (int i = 0; i < KEY_COUNT; ++i) if (key_pressed[i] && key_ctrl[i]) return true;
         return false;
     }
+    /**
+     * @brief 判断本帧是否有携带 Alt 的首次按下事件。
+     * @return 任意 key_pressed 对应的 key_alt 为 true 时为 true。
+     */
     bool any_alt_key()   const {
         for (int i = 0; i < KEY_COUNT; ++i) if (key_pressed[i] && key_alt[i]) return true;
         return false;
     }
 
+    /**
+     * @brief 当前鼠标拖动起点，使用逻辑坐标。
+     */
     Vec2 mouse_drag_start;
+    /**
+     * @brief 窗口输入是否处于鼠标拖动状态，默认 false。
+     */
     bool dragging = false;
 };
 
@@ -612,6 +1544,9 @@ struct Input {
 //  gap 只加在元素之间；next_frac / part 提供比例与等分，子布局可继承 gap。
 //  Stack 可按值复制，不拥有控件状态；不自动换行或计算内容高度。
 // =============================================================================
+/**
+ * @brief 绘制上下文的前置声明；完整接口见 Ui 的类定义。
+ */
 class Ui;
 
 /** @brief 临时选择控件状态的拥有者；析构恢复之前的作用域，不销毁状态。
@@ -619,10 +1554,27 @@ class Ui;
  */
 class StateScope {
 public:
+    /**
+     * @brief 禁止复制，避免重复恢复状态作用域。
+     */
     StateScope(const StateScope&) = delete;
+    /**
+     * @brief 禁止复制赋值，作用域按栈顺序管理。
+     */
     StateScope& operator=(const StateScope&) = delete;
+    /**
+     * @brief 转移恢复状态作用域的责任。
+     * @param other 同一线程中的现有句柄；转移后不再负责恢复。
+     */
     StateScope(StateScope&& other) noexcept;
+    /**
+     * @brief 禁止移动赋值，避免覆盖尚未退出的作用域。
+     */
     StateScope& operator=(StateScope&&) = delete;
+    /**
+     * @brief 恢复创建句柄前的状态作用域。
+     * @note 所属 Ui 须仍存活；不会释放控件内部状态，永久销毁使用 release_state_scope()。
+     */
     ~StateScope();
 private:
     friend class Ui;
@@ -635,62 +1587,220 @@ private:
  * 在所属 Ui 存活期间、同一帧内按嵌套顺序关闭；不要覆盖仍活跃的句柄。
  */
 struct ScrollScope {
+    /**
+     * @brief 所属 Ui 的借用指针，默认 nullptr；不得跨 Ui 使用。
+     */
     Ui*      ui         = nullptr;
+    /**
+     * @brief 滚动区域内部身份，默认 0；不应自行修改。
+     */
     uint64_t id         = 0;
+    /**
+     * @brief 创建句柄时的状态拥有者 ID，默认 0；不应自行修改。
+     */
     uint64_t state_scope_id = 0;   // 偏移属于创建句柄时的拥有者
+    /**
+     * @brief 视口逻辑矩形；修改字段不会重新设置裁剪。
+     */
     Rect     box;
+    /**
+     * @brief 内容总高度的本帧快照；更新使用 content()。
+     */
     float    content_h  = 0.0f;
+    /**
+     * @brief 最大滚动偏移，默认 0；由内容高度减去视口高度决定。
+     */
     float    max_offset = 0.0f;
+    /**
+     * @brief 本帧滚动偏移；内容坐标需减去此值。
+     */
     float    offset     = 0.0f;     // 本帧生效的偏移
+    /**
+     * @brief 句柄是否仍拥有收尾责任；默认 false。
+     */
     bool     active     = false;
 
+    /**
+     * @brief 创建不关联滚动区域的空句柄。
+     */
     ScrollScope() = default;
+    /**
+     * @brief 禁止复制，避免重复恢复裁剪。
+     */
     ScrollScope(const ScrollScope&) = delete;
+    /**
+     * @brief 禁止复制赋值。
+     */
     ScrollScope& operator=(const ScrollScope&) = delete;
+    /**
+     * @brief 转移滚动区域的收尾责任。
+     * @param o 同帧内按嵌套顺序移动的句柄；移动后原句柄失活。
+     */
     ScrollScope(ScrollScope&& o) noexcept
         : ui(o.ui), id(o.id), state_scope_id(o.state_scope_id), box(o.box), content_h(o.content_h),
           max_offset(o.max_offset), offset(o.offset), active(o.active) {
         o.active = false; o.ui = nullptr;
     }
+    /**
+     * @brief 禁止移动赋值，避免覆盖活动视口。
+     */
     ScrollScope& operator=(ScrollScope&&) = delete;
+    /**
+     * @brief 若仍活动则关闭滚动区域。
+     * @note 必须在所属 Ui 存活期间、创建它的帧内按后进先出顺序析构。
+     */
     ~ScrollScope();
 
+    /**
+     * @brief 关闭滚动区域并绘制滚动条，恢复外层裁剪。
+     * @note 可重复调用；嵌套作用域必须先关闭内层。
+     */
     void  close();              // 收尾（幂等；也可等析构）
+    /**
+     * @brief 更新内容高度，并将保存的偏移限制在新范围内。
+     * @param h 内容总高度，逻辑像素；应不小于 0。
+     * @note 用于先布局后取得高度的场景；不会自动重排已绘制内容。
+     */
     void  content(float h);     // 改内容高度（先排后量的场景）
+    /**
+     * @brief 设置滚动偏移。
+     * @param v 从内容顶部起的逻辑距离；钳制到 0..max_offset。
+     * @note 后续绘制使用更新后的 offset；已绘制内容不会重画到新位置。
+     */
     void  to(float v);          // 程序化滚动
+    /**
+     * @brief 取得本帧的垂直滚动偏移。
+     * @return offset 的当前快照。
+     */
     float y() const { return offset; }
 };
 
+/**
+ * @brief 按主方向切分矩形的值布局器；尺寸由调用方提供，元素间才插入 gap。
+ */
 struct Stack {
+    /**
+     * @brief 用于文本测量的借用 Ui 指针，默认 nullptr；Ui 须在使用期间存活。
+     */
     Ui*   ui   = nullptr;
+    /**
+     * @brief 尚未结算待插入 gap 的剩余区域；查询下一元素区域使用 rest()。
+     */
     Rect  area;                  // 剩余可用区
+    /**
+     * @brief 元素主方向间距，默认 0；调用方应使用非负值。
+     */
     float gap  = 0.0f;           // 元素间距
 
+    /**
+     * @brief 创建空的纵向布局器；默认没有 Ui，gap 为 0。
+     */
     Stack() = default;
+    /**
+     * @brief 创建顺序布局器。
+     * @param u 测量文本所用 Ui，可为 nullptr；不取得所有权。
+     * @param box 剩余可用的逻辑矩形。
+     * @param vertical true 沿 y 轴，false 沿 x 轴切分。
+     * @param gap_ 元素之间的间距，应非负。
+     */
     Stack(Ui* u, const Rect& box, bool vertical, float gap_)
         : ui(u), area(box), gap(gap_), vertical_(vertical) {}
 
+    /**
+     * @brief 查询主方向。
+     * @return 纵向为 true，横向为 false。
+     */
     bool  vertical() const { return vertical_; }
     // 剩余区域 —— 已结算"待垫的 gap"，即"下一个元素的起始位置"；只读不消费
+    /**
+     * @brief 查询下一元素可用区域，不消费空间。
+     * @return 已扣除下一元素前待插入 gap 的矩形。
+     */
     Rect  rest()     const;
+    /**
+     * @brief 查询主方向剩余长度。
+     * @return 纵向为 rest().h，横向为 rest().w。
+     */
     float remain()   const { const Rect r = rest(); return vertical_ ? r.h : r.w; }
+    /**
+     * @brief 检查尚存区域是否有正宽高。
+     * @return area.w 和 area.h 均大于 0 时为 true；不计算待插入 gap。
+     */
     bool  valid()    const { return area.w > 0.0f && area.h > 0.0f; }
 
     // ---- 沿主方向切走一块 ----
+    /**
+     * @brief 切出主方向上的固定长度。
+     * @param size 请求的逻辑长度；负数按 0，超过剩余则收窄。
+     * @return 切下的矩形，并推进当前布局。
+     */
     Rect next(float size);                  // 固定尺寸；超出剩余时收窄，不溢出
+    /**
+     * @brief 按当前主方向剩余长度比例切分。
+     * @param fraction 请求比例；0.5 表示剩余空间一半，最终按 next() 的边界处理。
+     * @return 切下的矩形，并推进当前布局。
+     */
     Rect next_frac(float fraction);         // 按剩余空间的比例
+    /**
+     * @brief 按实测文本宽度加额外留白切出空间。
+     * @param s UTF-8 文本。
+     * @param extra 附加逻辑长度，默认 0。
+     * @param font_size 字号，默认 0 使用主题字号。
+     * @param weight 字重，默认 -1 使用测量默认字重 400。
+     * @return 沿主方向切出的矩形。
+     * @note 按宽度测量，适合横向布局；纵向布局也会将该宽度当作请求高度。
+     */
     Rect next_text(const std::string& s, float extra = 0.0f,
                    float font_size = 0.0f, int weight = -1);   // 按文字宽度 + 额外留白
+    /**
+     * @brief 消费全部剩余空间。
+     * @return 已结算待插入 gap 的剩余矩形。
+     */
     Rect fill();                            // 吃掉剩余全部
+    /**
+     * @brief 推进主方向游标，不返回矩形。
+     * @param amount 逻辑距离；负数按 0，同时结算待插入 gap。
+     */
     void skip(float amount);                // 只推进游标，不产出
 
     // ---- 不改游标：把剩余区等分成 count 份，取第 index 份（份间留 gap）----
+    /**
+     * @brief 只读地等分剩余区域。
+     * @param index 零基分段索引。
+     * @param count 分段数量，必须大于 0。
+     * @return 扣除段间 gap 后的指定段；索引无效或空间不足返回空矩形。
+     * @note 不改变布局游标。
+     */
     Rect part(int index, int count) const;
 
     // ---- 在指定区域里开子布局；g < 0 表示继承当前 gap ----
+    /**
+     * @brief 在给定矩形中创建纵向子布局。
+     * @param box 子布局区域，不消费当前布局。
+     * @param g 子元素间距；默认 -1 或任意负数继承当前 gap。
+     * @return 按值返回的子布局器，借用相同 Ui。
+     */
     Stack vbox(const Rect& box, float g = -1.0f) const;
+    /**
+     * @brief 在给定矩形中创建横向子布局。
+     * @param box 子布局区域，不消费当前布局。
+     * @param g 子元素间距；默认 -1 或任意负数继承当前 gap。
+     * @return 按值返回的子布局器，借用相同 Ui。
+     */
     Stack hbox(const Rect& box, float g = -1.0f) const;
+    /**
+     * @brief 切下主方向空间并创建纵向子布局。
+     * @param size 调用 next(size) 消费的长度。
+     * @param g 子元素间距；默认 -1 继承当前 gap。
+     * @return 以切下矩形为区域的子布局。
+     */
     Stack vbox(float size, float g = -1.0f);    // 切一块并立刻开子布局
+    /**
+     * @brief 切下主方向空间并创建横向子布局。
+     * @param size 调用 next(size) 消费的长度。
+     * @param g 子元素间距；默认 -1 继承当前 gap。
+     * @return 以切下矩形为区域的子布局。
+     */
     Stack hbox(float size, float g = -1.0f);
 
 private:
@@ -705,19 +1815,58 @@ private:
 //  tween 按目标推进并在完成后停止续帧；smooth 是不申请帧的指数平滑函数。
 //  push_transform / pop_transform 只影响绘制，不影响布局与命中坐标。
 // =============================================================================
+/**
+ * @brief 将归一化进度映射为缓动值的函数指针。
+ * @note 输入通常为 0..1；自定义缓动可过冲，函数须在调用期间可用。
+ */
 using Easing = float (*)(float);
 
+/**
+ * @brief 可传给 tween()/fade() 的无状态缓动函数。
+ */
 namespace easing {
+/**
+ * @brief 线性进度映射。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ */
 inline float linear(float t) { return t; }
+/**
+ * @brief 三次方减速缓动。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ */
 inline float out_cubic(float t) { const float u = 1.0f - t; return 1.0f - u * u * u; }
+/**
+ * @brief 五次方减速缓动。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ */
 inline float out_quint(float t) { const float u = 1.0f - t; return 1.0f - u * u * u * u * u; }
+/**
+ * @brief 三次方加速后减速缓动。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ */
 inline float in_out_cubic(float t) {
     return t < 0.5f ? 4.0f * t * t * t : 1.0f - 4.0f * (1.0f - t) * (1.0f - t) * (1.0f - t);
 }
+/**
+ * @brief 指数减速缓动。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ * @note 输入不小于 1 时直接返回 1。
+ */
 inline float out_expo(float t) {
     return t >= 1.0f ? 1.0f : 1.0f - std::pow(2.0f, -10.0f * t);
 }
 // 轻微过冲（1.0 之后回弹一点点），做"弹一下"的强调动效用
+/**
+ * @brief 带轻微过冲的减速回弹。
+ * @param t 归一化进度，调用方应提供 0..1。
+ * @return 缓动后的进度。
+ * @note 中途结果可大于 1，不适合要求严格 0..1 的值。
+ */
 inline float out_back(float t) {
     const float c1 = 1.70158f, c3 = c1 + 1.0f;
     const float u = t - 1.0f;
@@ -727,75 +1876,191 @@ inline float out_back(float t) {
 
 // 仿射变换参数。语义与 CSS transform 一致：
 //   p' = translate + rotate(rotate°) * scale * (p - origin)
+/**
+ * @brief 绘制使用的仿射变换；不改变布局、裁剪逻辑坐标或控件命中区域。
+ */
 struct Transform {
+    /**
+     * @brief 逻辑平移向量，默认 (0,0)。
+     */
     Vec2  translate{0.0f, 0.0f};   // 逻辑单位的平移
+    /**
+     * @brief 绕 origin 的统一缩放，默认 1。
+     */
     float scale = 1.0f;            // 缩放（绕 origin）
+    /**
+     * @brief 旋转角度，单位为度；屏幕坐标下顺时针为正，默认 0。
+     */
     float rotate = 0.0f;           // 旋转角度，**度**，顺时针为正（屏幕坐标）
+    /**
+     * @brief 缩放与旋转中心的逻辑坐标，默认 (0,0)。
+     */
     Vec2  origin{0.0f, 0.0f};      // 缩放/旋转的中心（逻辑坐标）
 };
 
 // menubar() 无选择时 menu 与 item 均为 -1，可通过 valid() 查询。
+/**
+ * @brief 菜单栏一次选择的零基菜单和条目索引；默认均为 -1，表示未选择。
+ */
 struct MenuPick {
+    /**
+     * @brief 顶级菜单的零基索引，默认 -1 表示无选择。
+     */
     int menu = -1;   // 第几个顶级菜单（-1 = 本帧没有选择）
+    /**
+     * @brief 菜单项的零基索引，默认 -1 表示无选择。
+     */
     int item = -1;   // 该菜单里的第几项
+    /**
+     * @brief 判断本次菜单选择是否有效。
+     * @return menu 与 item 均不小于 0 时为 true。
+     */
     bool valid() const { return menu >= 0 && item >= 0; }
 };
 
 // =============================================================================
 //  六、Ui —— 每帧的绘制与组件入口
 // =============================================================================
-/** @brief 绘制、布局与交互入口；在所属 UI 线程使用。 */
+/**
+ * @brief 每帧的绘制、布局和交互入口；应用持有模型，组件调用不会建立持久控件树。
+ * @note 除明确说明外只在所属 UI 线程、有效帧中调用；Window 负责 begin_frame()/end_frame()。
+ * @note 坐标、字号和尺寸使用逻辑像素，字符串使用 UTF-8；文本和控件不会自动扩展传入区域。
+ * @note 组件指针参数借用应用模型；涉及 deferred 的回调和引用须保持到帧末。
+ */
 class Ui {
 public:
+    /**
+     * @brief 创建独立 Ui 状态。
+     * @note 正常应用使用 Window::ui()；独立 Ui 的字体和画布需由宿主后端提供。
+     */
     Ui();
+    /**
+     * @brief 释放内部控件状态和缓存。
+     * @note 所有状态作用域和滚动句柄必须先退出；不会销毁应用持有的数据。
+     */
     ~Ui();
+    /**
+     * @brief 禁止复制 Ui，避免共享内部焦点和状态表。
+     */
     Ui(const Ui&) = delete;
+    /**
+     * @brief 禁止复制赋值。
+     */
     Ui& operator=(const Ui&) = delete;
+    /**
+     * @brief 禁止移动 Ui，已绑定的窗口和作用域引用必须保持稳定。
+     */
     Ui(Ui&&) = delete;
+    /**
+     * @brief 禁止移动赋值。
+     */
     Ui& operator=(Ui&&) = delete;
 
     // ---------------- 帧生命周期（由 Window::run 调用，通常不用手动调）-------
+    /**
+     * @brief 开始一帧，准备输入、布局和绘制状态。
+     * @param width 客户区逻辑宽度。
+     * @param height 客户区逻辑高度。
+     * @param dt 本帧时间增量，秒；不在 (0,1) 时使用 1/60。
+     * @param dpi_scale 逻辑坐标到物理像素的正缩放系数。
+     * @note 通常由 Window 调用；不可嵌套开始帧，必须以 end_frame() 配对。
+     */
     void begin_frame(float width, float height, float dt, float dpi_scale);
+    /**
+     * @brief 执行帧末回调并完成状态收尾。
+     * @note 通常由 Window 调用；应先关闭本帧滚动和状态作用域，不得嵌套渲染。
+     */
     void end_frame();
 
-    /** @brief 为页面、会话或动态控件指定稳定的状态拥有者；隐藏时保留状态。
-     * id 在本 Ui 内唯一，0 表示原有未分组状态；嵌套作用域使用各自独立的 id。
-     * 返回的句柄只恢复当前作用域，永久销毁拥有者时调用 release_state_scope(id)。
+    /**
+     * @brief 为一组控件选择稳定的状态拥有者。
+     * @param id 当前 Ui 内唯一 ID；0 表示未分组状态，嵌套作用域各用独立 ID。
+     * @return 析构时恢复先前拥有者的 RAII 句柄。
+     * @note 隐藏或切页保留状态；永久销毁时另调用 release_state_scope()。
      */
     [[nodiscard]] StateScope state_scope(uint64_t id);
-    /** @brief 明确销毁指定拥有者的内部状态；不修改应用持有的业务数据。
-     * 仅 UI 线程调用。帧内延迟到所有 deferred 结束后释放，帧外立即释放。
-     * 隐藏、切页、离屏不应调用；0 和测量期间的调用忽略，其他作用域不受影响。
-     * 销毁后不要继续使用该拥有者；若复用 id，须等本帧 end_frame() 完成。
+    /**
+     * @brief 释放指定拥有者的内部控件状态。
+     * @param id 待永久销毁的状态 ID；0 与测量期间的请求忽略。
+     * @note 仅 UI 线程；帧内延迟到 deferred 完成后释放，帧外立即释放。
+     * @note 不修改应用模型；当帧结束前不要复用 ID，也不要在释放后继续使用该拥有者。
      */
     void release_state_scope(uint64_t id);
 
     // ---------------- 环境查询 ----------------
-    /** @brief 当前调用层可见的输入；被浮层或裁剪挡住时屏蔽鼠标按键、滚轮和拖拽。
-     * 鼠标坐标和键盘保留；自绘 hover 使用 pointer_available() 或 hovered()。
-     * 引用只在当前交互作用域内使用，不要带入 deferred 回调。
+    /**
+     * @brief 读取当前调用层可见的输入快照。
+     * @return 只供当前交互作用域借用的引用。
+     * @note 浮层、裁剪或测量可能屏蔽指针事件；鼠标坐标和键盘保留。自绘悬停使用 hovered()/pointer_available()，不要将此引用带入 deferred。
      */
     const Input& input() const;
-    /** @brief 原始帧输入，仅供全局快捷键、弹层外部点击检测等输入管理代码使用。 */
+    /**
+     * @brief 读取未经当前层过滤的帧输入。
+     * @return 当前帧原始输入的借用引用。
+     * @note 用于全局快捷键或弹层外部点击检测；使用者自行处理焦点和浮层归属。
+     */
     const Input& raw_input() const;
-    /** @brief 当前调用层的指针是否未被浮层、裁剪或测量模式屏蔽。 */
+    /**
+     * @brief 判断当前层能否使用指针输入。
+     * @return 未被裁剪、浮层或测量屏蔽时为 true。
+     */
     bool pointer_available() const;
+    /**
+     * @brief 读取当前主题。
+     * @return 由 Ui 拥有的借用引用，不应跨 Ui 生命周期保存。
+     */
     const Theme& theme() const;
+    /**
+     * @brief 复制并应用主题。
+     * @param t 完整主题值，推荐由 Theme::light()/dark() 创建。
+     * @note 相同主题不重复刷新；字体家族变化会重配文本渲染和相关缓存。
+     */
     void  set_theme(const Theme& t);
+    /**
+     * @brief 读取逻辑坐标到物理像素的比例。
+     * @return 例如 1.5 表示 150% 缩放。
+     */
     float dpi_scale() const;              // 例如 1.5
+    /**
+     * @brief 读取当前帧客户区宽度。
+     * @return 逻辑像素宽度。
+     */
     float width() const;                  // 逻辑宽
+    /**
+     * @brief 读取当前帧客户区高度。
+     * @return 逻辑像素高度。
+     */
     float height() const;                 // 逻辑高
+    /**
+     * @brief 读取按帧增量累计的 UI 时钟。
+     * @return 自 Ui 开始绘制以来累计的秒数。
+     * @note 不是墙钟；长时间无帧或宿主钳制 dt 时，不能用于真实计时。
+     */
     float time() const;                   // 秒
+    /**
+     * @brief 读取本帧时间增量。
+     * @return 秒数，与 begin_frame() 采用的有效 dt 一致。
+     */
     float frame_dt() const;
 
-    /** @brief 主线程在帧外请求一次更新；帧内、测量期间或未绑定窗口时返回 false。 */
+    /**
+     * @brief 在帧外请求一次后续绘制。
+     * @return 请求已交给窗口时为 true；帧内、测量或无窗口时为 false。
+     * @note 仅所属 UI 线程；跨线程通知使用 Window::wake()。
+     */
     bool request_next_frame();
 
-    /** @brief 自定义动画在当前帧申请一个后续帧；帧外或测量期间返回 false。
-     * 每帧仅在动画仍需推进时调用；停止调用即停止续帧，不改变全局动画开关。
+    /**
+     * @brief 在当前帧申请动画的下一帧。
+     * @return 有效帧中已申请更新时为 true；帧外、测量或无窗口时为 false。
+     * @note 每帧仅在动画仍需推进时调用；不改变全局 set_animating() 开关。
      */
     bool request_animation_frame();
-    /** @brief 当前帧登记一次延迟重绘；下一帧若仍需要，应重新登记。仅 UI 线程调用。 */
+    /**
+     * @brief 在当前帧登记一次延迟重绘。
+     * @param seconds 从现在起的秒数，钳制到 0..86400；非有限值忽略。
+     * @note 仅 UI 线程且帧内有效；多个请求保留最早期限，后续帧仍需要时须重新登记。
+     */
     void request_frame_in(float seconds);
 
     // ---- 布局测量 ----
@@ -807,61 +2072,217 @@ public:
     //     const float need = ui.end_measure().h;
     //     // 再用 max(声明高度, need) 画真正的卡片
     // 代价是这段绘制代码每帧跑两遍（测量那遍不碰像素），换来高度不再靠手填。
+    /**
+     * @brief 开始只记录几何边界的测量阶段。
+     * @note 不绘制、不响应输入、不排帧；不支持嵌套测量。与 end_measure() 配对，应用自身代码的副作用仍需调用方避免。
+     */
     void begin_measure();
+    /**
+     * @brief 结束测量并恢复输入和画布。
+     * @return 测量期间记录的逻辑外接矩形；无记录时为空矩形。
+     */
     Rect end_measure();
+    /**
+     * @brief 查询是否处于测量阶段。
+     * @return begin_measure() 与 end_measure() 之间为 true。
+     */
     bool measuring() const;
     // 显式启停连续动画；启用期间必须在动画结束时关闭。
+    /**
+     * @brief 设置持续动画更新开关。
+     * @param on true 请求持续绘制；false 退出持续模式。
+     * @note 动画结束后须显式关闭；测量期间忽略，不是独立定时器。
+     */
     void set_animating(bool on);
+    /**
+     * @brief 查询持续动画开关。
+     * @return set_animating() 保存的状态。
+     */
     bool animating() const;
 
+    /**
+     * @brief 设置当前帧的系统光标提示。
+     * @param c 请求的光标形状。
+     * @note 测量期间忽略；最终形状由平台后端映射。
+     */
     void set_cursor(Cursor c);
+    /**
+     * @brief 读取当前帧请求的光标形状。
+     * @return 最近一次 set_cursor() 设置的值。
+     */
     Cursor cursor() const;
 
     // 焦点与剪贴板（输入框用；剪贴板由平台后端提供）
+    /**
+     * @brief 读取当前焦点的内部身份令牌。
+     * @return 无焦点时为 nullptr；非空值不可解引用。
+     * @note 令牌不是应用模型指针，不能凭对象地址猜测其值。
+     */
     void* focused_id() const;
+    /**
+     * @brief 设置或清除控件焦点令牌。
+     * @param id 已有控件身份令牌；nullptr 清除焦点。
+     * @note 仅 UI 线程；令牌归属当前状态作用域。通常由组件自动管理焦点，不要传任意地址。
+     */
     void  set_focus(void* id);
 
     // ---------------- 图元 ----------------
+    /**
+     * @brief 填充整个后备画布。
+     * @param c 清屏颜色。
+     * @note 在本帧其它绘制之前调用；不清除应用模型或控件状态。
+     */
     void clear(const Color& c);
+    /**
+     * @brief 填充圆角矩形。
+     * @param r 逻辑矩形。
+     * @param c 填充颜色，包含 alpha。
+     * @param radius 圆角半径，默认 0 为直角。
+     */
     void fill_rect(const Rect& r, const Color& c, float radius = 0.0f);
+    /**
+     * @brief 描绘圆角矩形边框。
+     * @param r 逻辑矩形。
+     * @param c 描边颜色。
+     * @param radius 圆角半径，默认 0。
+     * @param width 逻辑线宽，默认 1。
+     */
     void stroke_rect(const Rect& r, const Color& c, float radius = 0.0f, float width = 1.0f);
     // 显式指定连续圆角强度（smooth < 0 表示用主题里的 0.6）
+    /**
+     * @brief 使用显式连续圆角强度填充矩形。
+     * @param r 逻辑矩形。
+     * @param c 填充颜色。
+     * @param radius 逻辑圆角半径。
+     * @param smooth 连续圆角强度，使用 0..1；负数使用主题设置。
+     */
     void fill_rect_s(const Rect& r, const Color& c, float radius, float smooth);
+    /**
+     * @brief 使用显式连续圆角强度描边。
+     * @param r 逻辑矩形。
+     * @param c 描边颜色。
+     * @param radius 逻辑圆角半径。
+     * @param width 逻辑线宽。
+     * @param smooth 连续圆角强度，使用 0..1；负数使用主题设置。
+     */
     void stroke_rect_s(const Rect& r, const Color& c, float radius, float width, float smooth);
     // 竖直渐变填充（上 → 下）。macOS 的边框、进度、标题栏都是这种两色竖直渐变。
+    /**
+     * @brief 以由上到下的双色渐变填充矩形。
+     * @param r 逻辑矩形。
+     * @param top 顶部颜色。
+     * @param bottom 底部颜色。
+     * @param radius 圆角半径，默认 0。
+     * @param smooth 连续圆角强度，默认 -1 使用主题设置。
+     */
     void fill_rect_grad(const Rect& r, const Color& top, const Color& bottom,
                         float radius = 0.0f, float smooth = -1.0f);
     // 只描上边（bezel 的顶部高光）：把描边裁到顶部 height 像素内
+    /**
+     * @brief 只绘制矩形顶部指定高度内的描边。
+     * @param r 逻辑矩形。
+     * @param c 描边颜色。
+     * @param radius 圆角半径。
+     * @param width 逻辑线宽。
+     * @param height 从顶部起保留描边的逻辑高度。
+     * @param smooth 连续圆角强度，默认 -1 使用主题设置。
+     */
     void stroke_rect_top(const Rect& r, const Color& c, float radius, float width, float height,
                          float smooth = -1.0f);
     // 内阴影：从内边缘向里衰减的一圈暗带。macOS 的输入框 / 复选框 / 表格靠它"凹"下去。
+    /**
+     * @brief 绘制向内衰减的圆角内阴影。
+     * @param r 面板逻辑矩形。
+     * @param c 阴影颜色。
+     * @param radius 面板圆角半径。
+     * @param blur 逻辑模糊半径。
+     * @param dy 垂直偏移，默认 0。
+     * @param smooth 连续圆角强度，默认 -1 使用主题设置。
+     */
     void inner_shadow(const Rect& r, const Color& c, float radius, float blur, float dy = 0.0f,
                       float smooth = -1.0f);
+    /**
+     * @brief 绘制实心圆。
+     * @param cx 圆心水平坐标。
+     * @param cy 圆心垂直坐标。
+     * @param radius 逻辑半径，应为非负值。
+     * @param c 填充色。
+     */
     void fill_circle(float cx, float cy, float radius, const Color& c);
-    // ---- 本地扩展（非上游 aino，见 README「对 aino 的改动」）----
-    // 把 RGBA8 位图缩放绘制到 box 内。上游 aino 没有任何位图绘制能力
-    // （image_well 只是占位），播放器要显示专辑封面，这里补一个最小实现：
-    // 双线性采样 + 可选圆角遮罩，逐像素走 Canvas::blend（自带裁剪）。
-    // 性能参考：120×120 物理像素约 0.35 ms，一帧只画一两张。
-    void draw_bitmap(const Rect& box, const uint8_t* rgba, int w, int h, float radius = 0.0f);
     // 月牙（图标用）：圆 (cx,cy,r) 减去圆 (cut_cx,cut_cy,cut_r)。
     // **不是**用背景色挖洞 —— 减法是几何上的，底下是什么色都不会穿帮。
+    /**
+     * @brief 绘制两圆差集形成的月牙。
+     * @param cx 主圆圆心 x。
+     * @param cy 主圆圆心 y。
+     * @param radius 主圆半径。
+     * @param cut_cx 扣除圆圆心 x。
+     * @param cut_cy 扣除圆圆心 y。
+     * @param cut_radius 扣除圆半径。
+     * @param c 差集填充色。
+     * @note 几何扣除而非背景色覆盖，底层图像仍可透出。
+     */
     void fill_crescent(float cx, float cy, float radius,
                        float cut_cx, float cut_cy, float cut_radius, const Color& c);
+    /**
+     * @brief 绘制带宽度的直线段。
+     * @param x0 起点 x。
+     * @param y0 起点 y。
+     * @param x1 终点 x。
+     * @param y1 终点 y。
+     * @param c 线颜色。
+     * @param width 逻辑线宽，默认 1。
+     */
     void draw_line(float x0, float y0, float x1, float y1, const Color& c, float width = 1.0f);
-    /** @brief 将已解码图像拉伸到 box，遵守当前裁剪与变换。 */
+    /**
+     * @brief 将已解码图像拉伸到目标矩形。
+     * @param image 调用期间借用的有效图像；不在此处加载文件。
+     * @param box 目标逻辑矩形；不自动保持宽高比。
+     * @note 遵守当前裁剪和绘制变换；图像应加载一次并跨帧复用。
+     */
     void draw_image(const Image& image, const Rect& box);
     // 画文本；Style 支持字号、字重、斜体、对齐、折行与行距。
+    /**
+     * @brief 按文本样式绘制 UTF-8 文字。
+     * @param text 文本内容；显式换行符生效。
+     * @param box 文字的布局区域；不会自动扩高。
+     * @param c 文字颜色；不由 st.fg 替代。
+     * @param st 默认 Style()；读取字号、字重、斜体、对齐、折行和行距。
+     * @note 默认左对齐、垂直居中，不自动软换行；长文本须测量并分配空间，必要时显式 push_clip()。
+     */
     void draw_text(const std::string& text, const Rect& box, const Color& c, const Style& st = Style());
-    /** @brief 在指定区域居中绘制系统图标；尊重当前裁剪、缩放和颜色。 */
+    /**
+     * @brief 在矩形内居中绘制平台系统符号。
+     * @param icon 语义图标；SystemIcon::Count 不是有效图标。
+     * @param box 绘制区域，使用较短边确定图标尺寸。
+     * @param color 图标颜色。
+     * @return 正常绘制成功时为 true，资源或参数无效时为 false；测量模式只登记区域并返回 true。
+     * @note 图标栅格尺寸上限为 512 物理像素；超出上限返回 false，可由调用方绘制回退符号。
+     */
     bool system_icon(SystemIcon icon, const Rect& box, const Color& color);
-    /** @brief 注册可唤醒重绘的悬停区；被裁剪或浮层遮住时返回 false。 */
+    /**
+     * @brief 登记悬停区域并查询指针是否可作用于此区域。
+     * @param box 需要悬停响应的逻辑区域。
+     * @return 指针在区域内且未被裁剪、浮层或测量阻挡时为 true。
+     * @note 区域参与悬停更新，不建立持久控件。
+     */
     bool hovered(const Rect& box);
     // 度量
+    /**
+     * @brief 测量比例字体文本宽度。
+     * @param text UTF-8 文本。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @param weight 字重，默认 -1 按 400 测量。
+     * @return 逻辑宽度；空串或无字体引擎时返回 0。
+     * @note 不做按区域宽度的自动折行；多行高度使用 text_height()。
+     */
     float text_width(const std::string& text, float font_size, int weight = -1) const;
+    /**
+     * @brief 取得字体的实际行高。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @return 逻辑行高，不包含 Style::line_gap。
+     */
     float line_height(float font_size) const;
-    /** @brief 通过所属窗口的系统剪贴板回调复制 UTF-8 文本。 */
-    void set_clipboard(const std::string& text);
 
     // ---------------- 等宽文本（终端 / 日志 / 表格） ----------------
     // draw_text 走比例字体：一行里每个字符的步进都不同，画不出"列对得齐"的东西。
@@ -876,29 +2297,97 @@ public:
     //
     // draw_mono_text 的 (x, y_top) 是文字**左上角**（和 draw_text 的 box 定位同义），
     // 并且自动裁到当前 push_clip 的区域内 —— 滚动区只要裁一次，不用自己切行。
+    /**
+     * @brief 测量等宽字体字符串宽度。
+     * @param text UTF-8 文本。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @param weight 字重，默认 400。
+     * @return 逻辑宽度；不自动折行。
+     */
     float mono_width(const std::string& text, float font_size, int weight = 400) const;
+    /**
+     * @brief 测量等宽字体的单个半角字符步进。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @param weight 字重，默认 400。
+     * @return 以 M 实测的逻辑宽度；无字体引擎时回退到字号的 0.6 倍。
+     */
     float mono_advance(float font_size, int weight = 400) const;   // 单个半角字符步进
+    /**
+     * @brief 取得等宽字体从顶边到基线的距离。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @param weight 字重，默认 400。
+     * @return 逻辑 ascent；无字体引擎时使用字号的 1.1 倍。
+     */
     float mono_ascent(float font_size, int weight = 400) const;    // 顶到基线的距离
+    /**
+     * @brief 以等宽字体在左上角位置绘制文本。
+     * @param text UTF-8 文本，不自动折行。
+     * @param x 文字左边的逻辑坐标。
+     * @param y_top 文字顶边的逻辑坐标，不是基线。
+     * @param c 文字颜色。
+     * @param font_size 逻辑字号；非正数使用主题字号。
+     * @param weight 字重，默认 400。
+     * @note 参与测量并遵守当前裁剪；该低层路径不支持对齐与旋转，坐标由调用方安排。
+     */
     void  draw_mono_text(const std::string& text, float x, float y_top, const Color& c,
                          float font_size, int weight = 400);
     // 按 st.wrap / '\n' 的真实折行结果算出这段文字要占多高（逻辑单位）。
     // 和 text_width 对称：aino 不做"高度自适应"，但高度是**可以量**的 ——
     // 折行规则和执行绘制时用的是同一套（layout_wrapped_lines），不是估算。
     // 所以给组件留高度时可以 width = text_width(...)、height = text_height(...)。
+    /**
+     * @brief 测量给定宽度下按真实折行结果需要的高度。
+     * @param text UTF-8 文本；显式换行符始终分行。
+     * @param width 可用逻辑宽度；不大于 1 返回 0。
+     * @param st 默认 Style()，按 st.wrap、字号、字重和行距测量。
+     * @return 所需逻辑高度；空串返回 0。
+     * @note 不修改布局、不自动调整控件区域；测量和绘制须采用一致的宽度与样式。
+     */
     float text_height(const std::string& text, float width, const Style& st = Style()) const;
     // alert 在给定宽度下需要多高（含内边距与标题行）。给 alert 留高度就用它。
+    /**
+     * @brief 计算提示卡片所需高度。
+     * @param title 单行标题，可为空。
+     * @param description 正文，可为空；按可用宽度折行。
+     * @param width 提示卡片总逻辑宽度。
+     * @param st 默认 Style()；用于匹配 alert() 的字号与内边距。
+     * @return 包含符号、内边距、标题和正文的逻辑高度。
+     */
     float alert_height(const std::string& title, const std::string& description,
                        float width, const Style& st = Style()) const;
 
     // 渐变 / 阴影（可选，不依赖即可）
+    /**
+     * @brief 在矩形外绘制柔和阴影。
+     * @param r 主体逻辑矩形。
+     * @param radius 主体圆角半径。
+     * @param blur 阴影逻辑模糊半径。
+     * @param c 阴影颜色。
+     * @param dy 垂直偏移，默认 1。
+     * @note 应先画阴影，再画主体和内容；阴影不增加布局占用。
+     */
     void drop_shadow(const Rect& r, float radius, float blur, const Color& c, float dy = 1.0f);
 
     // 对已绘制的后备缓冲做三趟可分离盒式模糊，按圆角区域写回；不模拟折射或色散。
     // 调用时机：必须先画背景、再调它、最后画面板内容（它只处理调用这一刻的像素）。
+    /**
+     * @brief 模糊当前后备缓冲中的指定背景区域。
+     * @param r 逻辑处理矩形。
+     * @param radius 区域圆角半径。
+     * @param blur 逻辑模糊半径。
+     * @note 先绘制背景，再模糊，最后画前景；只处理调用时已有像素，不模拟折射。
+     */
     void backdrop_blur(const Rect& r, float radius, float blur);
     // 玻璃面板 = backdrop_blur + 材质 + 高光边 + 外描边 + 投影，一条调用画完。
     //   ui.glass(rect, 12.0f);                       // 默认 12px 模糊
     //   ui.glass(rect, 12.0f, Style().background(...));  // 指定材质色
+    /**
+     * @brief 绘制带背景模糊的玻璃面板表面。
+     * @param r 面板逻辑矩形。
+     * @param radius 圆角半径，默认 12。
+     * @param st 默认 Style()；可设置背景材质色和 blur() 半径。
+     * @note 在背景之后、面板内容之前调用；不负责子控件布局或拖动。
+     */
     void glass(const Rect& r, float radius = 12.0f, const Style& st = Style());
 
     // ---------------- 动画 ----------------
@@ -906,200 +2395,838 @@ public:
     //   float t = ui.tween(make_id("w", rect), open ? 240.0f : 0.0f, 0.24f);
     //   ui.fill_rect(Rect(x, y, t, 4), ui.theme().tint);
     // 运行期间自动要帧；到达目标后不再要帧（空闲 CPU 依旧 0%）。
+    /**
+     * @brief 按稳定身份将数值平滑过渡到目标。
+     * @param id 当前 Ui/状态作用域内稳定且唯一的动画 ID。
+     * @param target 本次目标值。
+     * @param duration 过渡秒数，默认 0.22；目标改变时最小取 0.0001。
+     * @param e 缓动函数，默认 easing::out_cubic。
+     * @return 本帧显示值。
+     * @note 动画推进时自动申请帧，到达目标停止；首次出现使用目标值，反复改变 ID 会丢失连续性。
+     */
     float tween(uint64_t id, float target, float duration = 0.22f, Easing e = easing::out_cubic);
+    /**
+     * @brief 按稳定身份补间 RGBA 颜色。
+     * @param id 当前 Ui/状态作用域内稳定且唯一的动画 ID。
+     * @param target 目标颜色。
+     * @param duration 过渡秒数，默认 0.22；目标改变时最小取 0.0001。
+     * @param e 缓动函数，默认 easing::out_cubic。
+     * @return 本帧插值颜色。
+     * @note 运行时自动申请下一帧，完成后停止。
+     */
     Color tween_color(uint64_t id, const Color& target, float duration = 0.22f,
                       Easing e = easing::out_cubic);
     // 纯函数：指数平滑，和帧率无关（rate 越大跟得越紧）。没有终点时用它。
+    /**
+     * @brief 按本帧 dt 对当前值做指数平滑。
+     * @param current 调用方保存的当前值。
+     * @param target 目标值。
+     * @param rate 跟随速率，默认 14；正数越大越快，负数按 0。
+     * @return 下一显示值，调用方负责保存。
+     * @note 不保存内部动画状态，也不自动申请帧。
+     */
     float smooth(float current, float target, float rate = 14.0f) const;
     // 显隐淡入淡出：visible 为 true 归 1，false 归 0，返回本帧的值（0..1）
+    /**
+     * @brief 将可见状态转换成淡入淡出数值。
+     * @param id 当前 Ui/状态作用域内稳定且唯一的动画 ID。
+     * @param visible true 目标为 1，false 目标为 0。
+     * @param duration 过渡秒数，默认 0.18；目标改变时最小取 0.0001。
+     * @param e 缓动函数，默认 easing::out_cubic。
+     * @return 本帧的透明度过渡值；自定义过冲缓动可能超出 0..1。
+     */
     float fade(uint64_t id, bool visible, float duration = 0.18f, Easing e = easing::out_cubic);
 
     // ---------------- 变换 ----------------
     // 压入一个仿射变换，作用范围到对应的 pop_transform()。
     // 只影响绘制（几何 + 文字），不影响布局坐标与命中判定。
     // 支持嵌套：内层在外层的局部坐标里再变换一次。
+    /**
+     * @brief 压入绘制变换。
+     * @param t 平移、统一缩放、旋转及中心参数。
+     * @note 只影响绘制，不改变布局或命中；可嵌套，必须在同帧以 pop_transform() 配对。
+     */
     void push_transform(const Transform& t);
+    /**
+     * @brief 弹出最近一次绘制变换，恢复外层变换。
+     * @note 按后进先出顺序与 push_transform() 配对。
+     */
     void pop_transform();
+    /**
+     * @brief 取得当前累计绘制变换的近似分解。
+     * @return 已合成的平移、旋转和缩放值；不是任意仿射矩阵的无损表示。
+     */
     Transform transform() const;            // 当前累计变换（近似值，R/S/T 已合成）
+    /**
+     * @brief 判断当前绘制变换是否非单位变换。
+     * @return 存在有效平移、缩放或旋转时为 true。
+     */
     bool  transformed() const;              // 当前是否有非单位变换
 
     // ---------------- 组件 ----------------
     // 文本类
+    /**
+     * @brief 绘制正文标签。
+     * @param text UTF-8 文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 默认主题字号、400 字重、label 前景；支持显式换行、wrap_text() 与文本对齐。
+     * @note 纯展示，不返回点击、不占焦点；不会自动增高区域。
+     */
     void label(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制主标题。
+     * @param text UTF-8 文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 默认字号 22、字重 700；其余文本属性继承 Style。
+     * @note 纯展示，不返回点击、不占焦点；不会自动增高区域。
+     */
     void heading(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制分组标题。
+     * @param text UTF-8 文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 默认字号 15、字重 600；其余文本属性继承 Style。
+     * @note 纯展示，不返回点击、不占焦点；不会自动增高区域。
+     */
     void subheading(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制次要说明文字。
+     * @param text UTF-8 文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 默认主题字号、400 字重、label2 前景；显式 fg 可覆盖。
+     * @note 纯展示，不返回点击、不占焦点；不会自动增高区域。
+     */
     void muted_text(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制带小块背景的行内代码文字。
+     * @param text UTF-8 文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 默认主题字号减 1、400 字重；支持背景、边框和水平对齐。
+     * @note 纯展示，不返回点击、不占焦点；不会自动增高区域。此路径使用 draw_text()，不是等宽代码块，不读取所有文本修饰。
+     */
     void code_text(const std::string& text, const Rect& box, const Style& st = Style());
     // 只读代码块：等宽字体、行号、C++ 语法着色。**不滚动**，超出行数的部分被裁掉，
     // 所以调用方应当用 code_block_height() 算高度，而不是给个固定值。
+    /**
+     * @brief 绘制只读 C++ 代码块。
+     * @param code UTF-8 源码，按显式换行分行。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 包含行号、等宽文字和语法着色；不滚动、不软换行，使用 code_block_height() 预留高度。
+     */
     void  code_block(const std::string& code, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 计算只读代码块所需高度。
+     * @param code 与 code_block() 相同的源码。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 包含行号区域和内边距的逻辑高度。
+     */
     float code_block_height(const std::string& code, const Style& st = Style()) const;
 
     // 容器类
+    /**
+     * @brief 绘制卡片或面板表面。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 只绘制背景和边框，不改变布局、裁剪或后续控件的坐标。
+     */
     void panel(const Rect& box, const Style& st = Style());          // 卡片 / 面板
+    /**
+     * @brief 绘制水平或垂直细分隔线。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 方向由区域宽高决定；不是布局间距。
+     */
     void separator(const Rect& box, const Style& st = Style());      // 水平或垂直细线
+    /**
+     * @brief 绘制短文字徽标。
+     * @param text UTF-8 短标签；区域需容纳文字和内边距。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     */
     void badge(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制条形进度。
+     * @param value 进度，0..1；绘制时限制到此范围。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 只展示数值，不自动推进进度或申请持续动画。
+     */
     void progress(float value, const Rect& box, const Style& st = Style());   // value 0..1
-    /** @brief 环形进度，value 范围 0..1，使用现有主题轨道与强调色。 */
+    /**
+     * @brief 绘制环形进度。
+     * @param value 进度，0..1；绘制时限制到此范围。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 使用较短边安排圆环；不自动推进数值。
+     */
     void progress_ring(float value, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制内容占位骨架。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 默认静止；Style().animate() 后也只在指针悬停时播放。
+     */
     void skeleton(const Rect& box, const Style& st = Style());       // 占位骨架，.animate() 后悬停才播放
 
     // 交互类 —— 返回 true 表示本帧发生了"值变化"或"点击"
+    /**
+     * @brief 绘制动作按钮并处理一次激活。
+     * @param text 按钮 UTF-8 标题。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧鼠标点击或获得焦点后的 Enter/Space 激活时为 true。
+     * @note 禁用时不激活；未显式对齐时默认居中。模型无持久选中态。
+     */
     bool button(const std::string& text, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制符号文字按钮。
+     * @param glyph UTF-8 符号字符串；系统语义图标需使用 system_icon() 自行组合。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧激活时为 true。
+     * @note 默认居中；disabled 禁止交互。
+     */
     bool icon_button(const std::string& glyph, const Rect& box, const Style& st = Style());
     // 侧边栏条目：左对齐 + 选中底色。button 是居中的，拿它做导航一行行都会飘。
+    /**
+     * @brief 绘制侧栏导航项。
+     * @param label UTF-8 标签。
+     * @param active 应用传入的选中状态；函数不保存导航模型。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧激活时为 true，由调用方切换页面。
+     * @note 默认左对齐，选中状态使用导航底色；支持键盘焦点激活。
+     */
     bool nav_item(const std::string& label, bool active, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制单行文本输入框。
+     * @param value 应用持有的 UTF-8 字符串指针；nullptr 时不编辑。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧内容变化时为 true；聚焦或 Enter 本身不表示提交。
+     * @note Tab/Shift-Tab 遍历焦点；输入和粘贴过滤单行控制字符。 编辑状态随稳定模型身份保留；需要变化位置时可用 Style::id()。
+     */
     bool input(std::string* value, const Rect& box, const Style& st = Style());
     // 搜索框（NSSearchField）：胶囊输入框 + 框内左侧放大镜 + 有内容时的清除按钮。
     // 就是 input 的胶囊皮加两枚符号，所以光标/选区/IME 全部复用同一套逻辑。
+    /**
+     * @brief 绘制含搜索符号和清除按钮的搜索框。
+     * @param value 应用持有的 UTF-8 字符串指针；nullptr 时不编辑。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧内容变化时为 true；聚焦或 Enter 本身不表示提交。
+     * @note 复用 input() 的光标、选区、IME 和撤销行为；清除按钮会将模型置空。 编辑状态随稳定模型身份保留；需要变化位置时可用 Style::id()。
+     */
     bool search_field(std::string* value, const Rect& box, const Style& st = Style());
     // 颜色池（NSColorWell）：48×24 的圆角色块，点击返回 true，由调用方弹选择器。
+    /**
+     * @brief 绘制颜色样本触发器。
+     * @param c 展示颜色；函数不修改颜色。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧点击或键盘激活时为 true。
+     * @note 由调用方决定是否打开颜色选择器；不会自行弹层。
+     */
     bool color_well(const Color& c, const Rect& box, const Style& st = Style());
     // 颜色选择器：触发器 + RGB 三滑杆浮层，保留输入颜色的 alpha。
     // 浮层在帧末更新 *value 并调用 on_change；value/open 须存活至本帧结束。
+    /**
+     * @brief 绘制颜色触发器及 RGB 滑杆浮层。
+     * @param value 应用持有的可写颜色，调用期间和帧末须有效。
+     * @param open 应用持有的浮层开关，帧末仍须有效。
+     * @param on_change 可选变化回调，默认空；浮层在帧末写值后调用，参数为新颜色。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 保留输入 alpha；回调捕获的引用须存活到 end_frame()，不能用返回时机判断本帧最终值。
+     */
     void color_picker(Color* value, bool* open, const Rect& box,
                       const std::function<void(Color)>& on_change = {}, const Style& st = Style());
     // 图像池：中性填充、细边、系统图片符号与说明；不处理文件拖放。
+    /**
+     * @brief 绘制图片占位区域。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 仅展示中性底色、图片符号和说明，不加载文件、不接收拖放。
+     */
     void image_well(const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制复选框及标签。
+     * @param value 应用持有的布尔值；nullptr 不交互。
+     * @param label UTF-8 标签，允许空串。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧切换值时为 true。
+     * @note 支持点击及焦点键盘激活；disabled 不修改值。
+     */
     bool checkbox(bool* value, const std::string& label, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制布尔开关。
+     * @param value 应用持有的布尔值；nullptr 不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧值变化时为 true。
+     * @note 与 toggle_button() 的按钮按下态语义不同。
+     */
     bool toggle(bool* value, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制连续数值滑杆。
+     * @param value 应用持有的可写数值；nullptr 不交互。
+     * @param min_value 范围下限，调用方应保证小于 max_value。
+     * @param max_value 范围上限。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧交互改变数值时为 true。
+     * @note 调用方应提供有限数值和有效区间；无自动数值格式解析。
+     */
     bool slider(float* value, float min_value, float max_value, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制普通单选页签。
+     * @param labels 页签 UTF-8 标签列表。
+     * @param index 应用持有的零基选中索引；应对应 labels 中的有效项。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 选中索引发生变化时为 true。
+     * @note 只画页签，不绘制或管理页面内容；空列表或空索引指针不交互。
+     */
     bool tabs(const std::vector<std::string>& labels, int* index, const Rect& box, const Style& st = Style());
-    /** @brief 带关闭请求和状态标记的普通页签；溢出时提供翻页按钮。 */
+    /**
+     * @brief 绘制支持关闭请求的普通页签。
+     * @param labels 页签标签列表。
+     * @param index 应用持有的零基选中索引。
+     * @param options 关闭请求、标记颜色及最大项宽度选项。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 显式样式参数；此重载没有默认实参。
+     * @return 选中索引变化时为 true；关闭请求通过 options.close_index 单独输出。
+     * @note 函数不会删除数据。options 内指针只借用到调用结束；横向溢出时提供翻页按钮。
+     */
     bool tabs(const std::vector<std::string>& labels, int* index, const Rect& box,
               const TabOptions& options, const Style& st);
+    /**
+     * @brief 绘制等分的单选分段控件。
+     * @param items UTF-8 候选项；索引对应原始列表。
+     * @param index 应用持有的零基选中索引；nullptr 不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中索引变化时为 true。
+     * @note 等分区域，不负责页面内容。
+     */
     bool segmented(const std::vector<std::string>& items, int* index, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制下拉单选框。
+     * @param items UTF-8 候选项；索引对应原始列表。
+     * @param index 应用持有的零基选中索引；nullptr 不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中索引变化时为 true。
+     * @note 组件管理打开状态；选择后关闭，Escape 取消。
+     */
     bool select(const std::vector<std::string>& items, int* index, const Rect& box, const Style& st = Style());
 
     // --- 表单补充 ---
     // 单选组：纵向等分 box.h，每行一个圆点 + 标签
+    /**
+     * @brief 绘制纵向单选圆点组。
+     * @param items UTF-8 候选项；索引对应原始列表。
+     * @param index 应用持有的零基选中索引；nullptr 不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中索引变化时为 true。
+     * @note 按区域高度纵向等分各行；须给标签和圆点预留空间。
+     */
     bool radio_group(const std::vector<std::string>& items, int* index, const Rect& box, const Style& st = Style());
     // 数值步进器：[−] 数值 [+] 三段式，点击左右按钮 ±step
+    /**
+     * @brief 绘制数值减号、显示值和加号。
+     * @param value 应用持有的可写数值。
+     * @param step 每次增减量，应为正有限值。
+     * @param min_value 允许的下限，应不大于 max_value。
+     * @param max_value 允许的上限。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧数值变化时为 true。
+     * @note 步进结果限制在区间内；不提供自由文本编辑。
+     */
     bool stepper(float* value, float step, float min_value, float max_value, const Rect& box, const Style& st = Style());
     // 多行文本框：换行由 '\n' 决定，不做软换行（超宽的行横向裁掉）
+    /**
+     * @brief 绘制可编辑的多行文本区域。
+     * @param value 应用持有的 UTF-8 字符串指针；nullptr 时不编辑。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧内容变化时为 true；聚焦或 Enter 本身不表示提交。
+     * @note 仅显式换行，不软换行；超宽行按区域裁剪。Tab/Shift-Tab 遍历焦点，不插入缩进；粘贴可保留 Tab。 编辑状态随稳定模型身份保留；需要变化位置时可用 Style::id()。
+     */
     bool textarea(std::string* value, const Rect& box, const Style& st = Style());
     // 星级评分：点击第 i 颗星 → *value = i+1；再点当前值可清零
+    /**
+     * @brief 绘制可清零的星级评分。
+     * @param value 应用持有的星数；0 表示未评分。
+     * @param max_stars 可显示的最大星数，范围 1..32；超出范围不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧评分变化时为 true。
+     * @note 激活第 i 颗星设置为 i+1，再激活当前值可清零。
+     */
     bool rating(int* value, int max_stars, const Rect& box, const Style& st = Style());
 
     // --- 展示补充 ---
+    /**
+     * @brief 绘制文字头像。
+     * @param text UTF-8 名称；使用首个字符作为标记。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 区域中绘制圆形背景，不加载图片头像。
+     */
     void avatar(const std::string& text, const Rect& box, const Style& st = Style());   // 圆形头像，取首字
+    /**
+     * @brief 绘制加载指示器。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 默认由悬停驱动；Style().animate() 可请求持续播放，停止时不再传入该样式。
+     */
     void spinner(const Rect& box, const Style& st = Style());                           // 旋转指示器
+    /**
+     * @brief 绘制含符号、标题和说明的提示卡片。
+     * @param title 单行 UTF-8 标题，可为空。
+     * @param description UTF-8 说明，可为空；正文按可用宽度折行。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 使用 alert_height() 预留实际高度；这是静态提示，不是模态确认框。
+     */
     void alert(const std::string& title, const std::string& description, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制路径层级文字。
+     * @param items 从根到当前层级的 UTF-8 标签。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 纯展示，不返回层级点击事件。
+     */
     void breadcrumb(const std::vector<std::string>& items, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制快捷键提示外观。
+     * @param text 显示的按键或组合键文本。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 只显示文字，不注册快捷键。
+     */
     void kbd(const std::string& text, const Rect& box, const Style& st = Style());       // 按键提示
+    /**
+     * @brief 绘制可折叠分组的标题触发器。
+     * @param title UTF-8 标题。
+     * @param open 应用持有的展开开关。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧展开状态变化时为 true。
+     * @note 内容由调用方根据 *open 绘制，函数不自动为内容预留高度。
+     */
     bool accordion(const std::string& title, bool* open, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制只读文字表格。
+     * @param headers 列标题，决定列数。
+     * @param rows 每行的单元格文字；调用方应提供与表头匹配的列数。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 不自动创建滚动区，不返回选择或排序事件；区域须容纳所需行列。
+     */
     void table(const std::vector<std::string>& headers,
                const std::vector<std::vector<std::string>>& rows,
                const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制紧凑折线图。
+     * @param values 按绘制顺序排列的有限样本值。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 按当前样本范围安排纵向位置，不绘制坐标轴，不计算业务数据。
+     */
     void sparkline(const std::vector<float>& values, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制紧凑柱状图。
+     * @param values 按绘制顺序排列的有限样本值。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 样本宽度由区域等分；不自动滚动或绘制坐标轴。
+     */
     void bars(const std::vector<float>& values, const Rect& box, const Style& st = Style());
 
     // --- 分组按钮、复合输入、列表与日期 ---
 
     // Toggle / Toggle Group：按下态按钮（不是开关！开关是 toggle()）
+    /**
+     * @brief 绘制保持按下态的布尔按钮。
+     * @param label UTF-8 按钮标签。
+     * @param value 应用持有的布尔按下状态。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧切换状态时为 true。
+     * @note 这是按钮选中态；开关外观使用 toggle()。
+     */
     bool toggle_button(const std::string& label, bool* value, const Rect& box, const Style& st = Style());
     // 单选（*index = -1 表示一个都不选）／多选（*mask 的第 i 位）
+    /**
+     * @brief 绘制可取消的单选按钮组。
+     * @param items UTF-8 标签。
+     * @param index 应用持有的零基选中索引；-1 表示均未选中。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中状态变化时为 true。
+     * @note 再激活当前项可取消选择，写入 -1。
+     */
     bool toggle_group(const std::vector<std::string>& items, int* index, const Rect& box, const Style& st = Style());
+    /**
+     * @brief 绘制多选按钮组。
+     * @param items UTF-8 标签；最多处理前 32 项。
+     * @param mask 应用持有的位掩码；第 i 位对应第 i 项。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧位掩码变化时为 true。
+     * @note 函数不分配超过 32 位的选择状态。
+     */
     bool toggle_group_multi(const std::vector<std::string>& items, std::uint32_t* mask,
                             const Rect& box, const Style& st = Style());
 
     // Button Group：共用轨道的动作按钮，各自独立触发，无持久选中态
+    /**
+     * @brief 绘制共用轨道的一次性动作按钮组。
+     * @param items UTF-8 动作标签。
+     * @param clicked_index 可选输出，激活时写入零基索引；未激活不保证清空旧值。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧任一动作被激活时为 true。
+     * @note 没有持久选中态；只有返回 true 时读取 clicked_index。
+     */
     bool button_group(const std::vector<std::string>& items, int* clicked_index,
                       const Rect& box, const Style& st = Style());
 
     // Input Group：左右挂前缀/后缀（单位、币种、@域名）
+    /**
+     * @brief 绘制带只读前后缀的单行输入。
+     * @param value 应用持有的 UTF-8 编辑字符串。
+     * @param prefix 只读前缀，可为空。
+     * @param suffix 只读后缀，可为空。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧编辑内容变化时为 true。
+     * @note 前后缀不写入模型；中间编辑区复用 input()，调用方负责预留宽度。
+     */
     bool input_group(std::string* value, const std::string& prefix, const std::string& suffix,
                      const Rect& box, const Style& st = Style());
     // Input OTP：length 个格子，自动聚焦、只收数字、退格回退、方向键移动
+    /**
+     * @brief 绘制分格数字验证码输入。
+     * @param value 应用持有的 ASCII 数字字符串。
+     * @param length 目标格数；1..12，超过 12 按 12，非正数不绘制。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧内容变化时为 true。
+     * @note 只接受数字，支持退格与左右移动；不提供 input() 的完整 IME、选区和撤销能力。
+     */
     bool input_otp(std::string* value, int length, const Rect& box, const Style& st = Style());
 
     // Field：标签 + 控件槽 + 描述/错误文案。control 拿到的是控件该占的矩形
+    /**
+     * @brief 绘制表单标签、控件槽及说明或错误。
+     * @param label UTF-8 标签，可为空。
+     * @param hint UTF-8 提示，可为空。
+     * @param error UTF-8 错误，可为空；非空时优先显示它。
+     * @param control 立即调用的绘制回调，接收预留控件矩形；空回调跳过控件。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 不持有模型。用 field_height() 预留高度；提示和错误区域按单行安排。
+     */
     void field(const std::string& label, const std::string& hint, const std::string& error,
                const Rect& box, const std::function<void(const Rect&)>& control,
                const Style& st = Style());
     // Field 的高度估算（和 field() 用同一套数值，避免"算的"和"画的"对不上）
+    /**
+     * @brief 计算表单行高度。
+     * @param label 与 field() 相同的标签。
+     * @param hint 与 field() 相同的提示。
+     * @param error 与 field() 相同的错误。
+     * @param control_h 调用方需要的控件逻辑高度。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 控件高度加上实际存在的标签和单行信息区域及间隔。
+     * @note 不按宽度做多行测量；长说明需由应用单独布局。
+     */
     float field_height(const std::string& label, const std::string& hint, const std::string& error,
                        float control_h, const Style& st = Style()) const;
 
     // Item：一行条目（标题 + 描述 + 尾部文字），整行可点
+    /**
+     * @brief 绘制整行可激活的标题、说明与尾部文字。
+     * @param title UTF-8 主标题。
+     * @param description UTF-8 次级说明，可为空。
+     * @param trailing UTF-8 右侧文字，可为空。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧行被激活时为 true。
+     * @note 不自动增高；为尾部文字和左侧内容保留不重叠的空间。
+     */
     bool item(const std::string& title, const std::string& description, const std::string& trailing,
               const Rect& box, const Style& st = Style());
     // Empty：居中的空状态标题与描述
+    /**
+     * @brief 绘制居中的空状态说明。
+     * @param title UTF-8 主标题。
+     * @param description UTF-8 说明，可为空。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 纯展示，不创建刷新或新增按钮。
+     */
     void empty_state(const std::string& title, const std::string& description,
                      const Rect& box, const Style& st = Style());
 
     // Pagination：页码器，自动省略号；返回本帧是否翻页
+    /**
+     * @brief 绘制带前后翻页和省略号的页码器。
+     * @param page 应用持有的零基页号；界面显示为 page+1。
+     * @param total_pages 总页数；小于 1 按 1 展示。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧页号变化时为 true。
+     * @note 只管理页号，数据分页由调用方完成。
+     */
     bool pagination(int* page, int total_pages, const Rect& box, const Style& st = Style());
 
     // Calendar：月历（纯整数日期运算，不依赖 <ctime>，三平台同一结果）
+    /**
+     * @brief 绘制整数年月日的月历选择器。
+     * @param year 应用持有的公历年份，提供有效业务年份。
+     * @param month 应用持有的月份，1..12。
+     * @param day 应用持有的日号，1..当月天数。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧翻月或日期选择导致值变化时为 true。
+     * @note 不使用时区；年月日指针均须有效，初始范围应由调用方校验。
+     */
     bool calendar(int* year, int* month, int* day, const Rect& box, const Style& st = Style());
 
     // --- 浮层类（自己负责盖在其它组件之上）---
     // 悬停提示：鼠标进入 anchor 时在它上/下方弹一个气泡（帧末绘制）
+    /**
+     * @brief 为悬停目标登记帧末提示气泡。
+     * @param anchor 触发悬停的逻辑区域。
+     * @param text UTF-8 提示内容。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 不占布局，自动选择目标上方或下方；调用发生在帧内。
+     */
     void tooltip(const Rect& anchor, const std::string& text, const Style& st = Style());
     // 下拉菜单：box 是触发按钮，点开后弹列表；选中某项时返回 true 并写入 *clicked_index
+    /**
+     * @brief 绘制按钮及下拉动作菜单。
+     * @param label 触发按钮的 UTF-8 标题。
+     * @param items 菜单项标签。
+     * @param clicked_index 选中时输出原始列表的零基索引；仅返回 true 时读取。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中某项时为 true。
+     * @note box 是触发器区域，弹出列表不占原布局；Escape 关闭。
+     */
     bool menu(const std::string& label, const std::vector<std::string>& items,
-              int* clicked_index, const Rect& box, const Style& st = Style(),
-              const MenuOptions& options = MenuOptions());
+              int* clicked_index, const Rect& box, const Style& st = Style());
     // 菜单栏：横向一排顶级菜单，点开一个之后把鼠标划到隔壁会自动切换
     // （桌面菜单栏的标准行为，Web 上一般做不到）。labels 与 items 一一对应。
     // 返回本帧选中的是哪一项，没选到就 MenuPick{}。
+    /**
+     * @brief 绘制桌面式顶级菜单栏。
+     * @param labels 顶级菜单标题。
+     * @param items 各顶级菜单的条目数组；顺序应与 labels 一一对应。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选择的菜单和条目索引；无选择时两者均为 -1。
+     * @note 打开后可在顶级菜单间切换；函数不执行菜单业务。
+     */
     MenuPick menubar(const std::vector<std::string>& labels,
                      const std::vector<std::vector<std::string>>& items,
                      const Rect& box, const Style& st = Style());
     // 模态面板：box 处一块浮起的面（r10 + Primary 投影，**不铺整屏黑幕** ——
     // macOS 的模态只是窗口失去焦点，不会被压暗），返回"本帧是否处于打开态"。
     // 自己的按钮紧接着 dialog() 之后画即可，层级由 gate_claim 保证在面板之上。
+    /**
+     * @brief 绘制模态对话面板。
+     * @param title UTF-8 标题。
+     * @param body UTF-8 正文。
+     * @param open 应用持有的打开状态。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本次是否绘制了面板；本次关闭时仍返回 true，最终打开状态须读取 *open。
+     * @note 不提供确认按钮；操作控件紧接着本调用绘制。关闭后调用方负责业务，背景不铺整屏黑幕。
+     */
     bool dialog(const std::string& title, const std::string& body, bool* open,
                 const Rect& box, const Style& st = Style());
     // 工作表（sheet）：贴在窗口标题栏下方、**上平下圆**的模态面板。窗口其余部分
     // 只失去焦点、不压黑（整屏黑幕是 Web Dialog 的 overlay，mac 的 sheet 没有）。
     // 按钮和 dialog 一样由调用方在它之后续画。
+    /**
+     * @brief 绘制工作表样式的模态面板。
+     * @param title UTF-8 标题。
+     * @param body UTF-8 正文。
+     * @param open 应用持有的打开状态。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本次是否绘制了面板；本次关闭时仍返回 true，最终打开状态须读取 *open。
+     * @note 不提供确认按钮；操作控件紧接着本调用绘制。关闭后调用方负责业务，背景不铺整屏黑幕。
+     */
     bool sheet(const std::string& title, const std::string& body, bool* open,
                const Rect& box, const Style& st = Style());
     // 轻提示条（通常自己摆在右下角；生命周期由调用方用 bool 控制）
+    /**
+     * @brief 绘制轻量消息条。
+     * @param text UTF-8 消息。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 不内置计时或关闭状态，显示时长、位置和消失由调用方管理。
+     */
     void toast(const std::string& text, const Rect& box, const Style& st = Style());
 
     // Popover：返回调用时的打开状态；draw 在帧末执行，收到内容区矩形。
     // open 及回调引用的数据须存活至本帧结束；回调关闭面板不改变已返回的值。
+    /**
+     * @brief 绘制触发器并登记帧末弹出内容。
+     * @param label 触发按钮标题。
+     * @param open 应用持有的打开状态，须存活到帧末。
+     * @param content 内容区域请求的逻辑宽高。
+     * @param draw 帧末绘制回调，参数为内容矩形；捕获引用须存活到帧末。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 调用时的打开状态；回调内关闭不改变已返回结果。
+     * @note 浮层位置基于触发器安排，不修改外层布局。
+     */
     bool popover(const std::string& label, bool* open, const Rect& box, Vec2 content,
                  const std::function<void(const Rect&)>& draw, const Style& st = Style());
     // Hover Card：悬停时在帧末绘制只读内容；回调引用的数据须存活至本帧结束。
+    /**
+     * @brief 登记悬停显示的只读内容卡片。
+     * @param anchor 悬停触发区域。
+     * @param content 内容的请求逻辑宽高。
+     * @param draw 帧末绘制回调；引用数据须保持到帧末。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @note 只读提示用途，不适合需要持续键盘焦点的表单。
+     */
     void hover_card(const Rect& anchor, Vec2 content, const std::function<void(const Rect&)>& draw,
                     const Style& st = Style());
     // Alert Dialog：带确认/取消的模态框。返回 true 表示本帧点了确认。
     // 传 Style().destructive() 则确认键使用中性底和危险色文字。
+    /**
+     * @brief 绘制带确认和取消按钮的模态对话框。
+     * @param title UTF-8 标题。
+     * @param body UTF-8 正文。
+     * @param confirm 确认按钮文字。
+     * @param cancel 取消按钮文字。
+     * @param open 应用持有的打开状态。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧确认被激活时为 true；取消不会返回 true。
+     * @note Style().destructive() 使用危险确认样式；仅返回 true 后提交业务操作。
+     */
     bool alert_dialog(const std::string& title, const std::string& body,
                       const std::string& confirm, const std::string& cancel,
                       bool* open, const Rect& box, const Style& st = Style());
     // Drawer：位置由 box 指定的模态面板。
+    /**
+     * @brief 绘制指定区域内的模态抽屉。
+     * @param title UTF-8 标题。
+     * @param open 应用持有的打开状态；nullptr 或关闭时不绘制。
+     * @param box 抽屉的逻辑区域；宽高须为正，调用方负责足够的内容空间。
+     * @param draw 立即执行的内容绘制回调，收到内部内容矩形；空回调仅绘制面板。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本次是否绘制了抽屉；回调或本次关闭操作可将 *open 置为 false，最终状态须读取 *open。
+     * @note 回调只借用至调用结束；位置由 box 指定，不会自动为外围内容重新布局。
+     */
     bool drawer(const std::string& title, bool* open, const Rect& box,
                 const std::function<void(const Rect&)>& draw, const Style& st = Style());
     // Context Menu：在 area 内右键弹出（不占布局，弹层在鼠标位置）
+    /**
+     * @brief 登记区域内右键打开的动作菜单。
+     * @param area 可触发右键菜单的逻辑区域。
+     * @param items UTF-8 动作标签。
+     * @param clicked_index 选中时写入零基索引；只在返回 true 时读取。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中菜单项时为 true。
+     * @note 不占布局，弹层在指针附近绘制；菜单关闭不执行应用业务。
+     */
     bool context_menu(const Rect& area, const std::vector<std::string>& items,
                       int* clicked_index, const Style& st = Style());
     // Combobox：可搜索的下拉选择（输入即过滤，上下键 + 回车）
+    /**
+     * @brief 绘制带搜索输入的下拉选择框。
+     * @param items UTF-8 候选项；索引对应原始列表。
+     * @param index 应用持有的零基选中索引；nullptr 不交互。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧选中索引变化时为 true。
+     * @note 输入即时筛选，方向键选择、Enter 确认、Escape 关闭；过滤不改变原始 items 索引。
+     */
     bool combobox(const std::vector<std::string>& items, int* index,
                   const Rect& box, const Style& st = Style());
 
     // 可拖动分栏：ratio 是分隔线位置（0..1），拖动时更新
+    /**
+     * @brief 绘制可拖动分隔线并输出两侧区域。
+     * @param ratio 应用持有的分隔比例，使用 0..1。
+     * @param first 可选输出，第一侧内容区域。
+     * @param second 可选输出，第二侧内容区域。
+     * @param vertical 默认 true，竖分隔线形成左右两栏；false 为上下两栏。
+     * @param min_ratio 两侧最小比例，默认 0.15；调用方应保证 0 <= min_ratio <= 0.5。
+     * @param box 组件的逻辑布局区域；调用方负责足够的内容空间。
+     * @param st 可选修饰，默认 Style()；未设置属性由组件和主题决定。
+     * @return 本帧拖动改变比例时为 true。
+     * @note 分隔热区占据空间；函数只给出矩形，不绘制子内容。
+     */
     bool split_pane(float* ratio, const Rect& box, Rect* first, Rect* second,
                     bool vertical = true, float min_ratio = 0.15f, const Style& st = Style());
 
     // 将回调推迟到 end_frame()；按值捕获临时值，引用的数据须存活至帧末。
+    /**
+     * @brief 将回调推迟到当前帧 end_frame() 执行。
+     * @param fn 按值保存的回调；临时值须按值捕获，引用须保持至帧末。
+     * @note 回调只在 UI 线程执行，不是异步任务；不要在回调中销毁所属 Ui。
+     */
     void deferred(std::function<void()> fn);
 
     // 布局辅助（立即模式下的轻量自动布局）
     // 按 ratio = 宽/高，从宽度算出高度。
     // 立即模式里没有"容器组件"，所以它就是一个算矩形的小工具：
     //   Rect r = Ui::aspect_rect(cell, 16.0f / 9.0f);  ui.fill_rect(r, bg);
+    /**
+     * @brief 从区域宽度计算固定宽高比的矩形。
+     * @param box 提供 x、y、宽度的逻辑矩形。
+     * @param ratio 宽/高；应为正数，非正数时保留原矩形。
+     * @return 保留 x、y、w；正比例时高度为 w/ratio 四舍五入后的逻辑整数。
+     * @note 不限制结果到原高度；不是将内容缩放到 box 内。
+     */
     static Rect aspect_rect(const Rect& box, float ratio);
     // 顺序布局器
+    /**
+     * @brief 创建纵向顺序布局器。
+     * @param box 可用逻辑区域。
+     * @param gap 相邻元素间距，默认 0，应非负。
+     * @param pad 统一内边距，默认 0；正数先缩进 box，非正数不缩进。
+     * @return 借用当前 Ui 的值布局器，不注册控件状态。
+     * @note 不自动换行或计算内容高度；调用方负责请求尺寸。
+     */
     Stack vbox(const Rect& box, float gap = 0.0f, float pad = 0.0f);
+    /**
+     * @brief 创建横向顺序布局器。
+     * @param box 可用逻辑区域。
+     * @param gap 相邻元素间距，默认 0，应非负。
+     * @param pad 统一内边距，默认 0；正数先缩进 box，非正数不缩进。
+     * @return 借用当前 Ui 的值布局器，不注册控件状态。
+     * @note 不自动换行或计算内容高度；调用方负责请求尺寸。
+     */
     Stack hbox(const Rect& box, float gap = 0.0f, float pad = 0.0f);
 
     // 裁剪（几何与文字都会被限制在区域内）
+    /**
+     * @brief 压入绘制裁剪区域。
+     * @param r 逻辑裁剪矩形；与外层裁剪取交集。
+     * @note 同帧按后进先出顺序以 pop_clip() 配对；几何、文字及命中按有效区域处理。
+     */
     void push_clip(const Rect& r);
+    /**
+     * @brief 恢复外层裁剪区域。
+     * @note 与最近一次 push_clip() 配对，不要弹出滚动作用域内部拥有的裁剪。
+     */
     void pop_clip();
 
     // ---- 滚动 ----
@@ -1118,7 +3245,24 @@ public:
     //     });
     //
     // 滚轮只在鼠标位于 box 内时生效；返回的 drawn 可以直接断言"只画了一屏"。
+    /**
+     * @brief 创建垂直滚动视口。
+     * @param box 固定视口逻辑矩形，决定区域身份。
+     * @param content_h 内容总逻辑高度；小于视口高度时偏移上限为 0。
+     * @return 同帧内关闭的滚动作用域句柄。
+     * @note 作用域压入裁剪，偏移按区域和状态拥有者保存；绘制坐标需减去 sc.offset，析构收尾画滚动条。
+     */
     ScrollScope scroll(const Rect& box, float content_h);
+    /**
+     * @brief 按固定行高只构建可见项。
+     * @tparam F 可按 (int, const Rect&) 调用的行绘制器。
+     * @param box 列表视口逻辑矩形。
+     * @param count 总项数，非正数不调用回调。
+     * @param item_h 每行固定逻辑高度，须大于 0.01 才构建可见项。
+     * @param draw 立即调用的可见行回调，接收原始零基索引与已减滚动偏移的行矩形。
+     * @return 本帧调用 draw 的行数。
+     * @note F 必须可按 (int, const Rect&) 调用；函数内自动管理视口与滚动条，不支持可变行高。
+     */
     template <class F>
     int scroll(const Rect& box, int count, float item_h, F&& draw) {
         ScrollScope sc = scroll(box, float(std::max(count, 0)) * item_h);
@@ -1136,12 +3280,47 @@ public:
     }
 
     // 低层零件：自己算可见区间、自己画，只要偏移与滚动条
+    /**
+     * @brief 更新滚动并计算固定行高的可见范围。
+     * @param box 逻辑视口，应与 scroll_bar() 使用相同区域。
+     * @param count 总行数；负数按 0。
+     * @param item_h 固定逻辑行高，应为正数。
+     * @param first 可选输出，首个可见零基索引。
+     * @param last 可选输出，最后可见零基索引，包含此项。
+     * @return 当前逻辑滚动偏移；空列表输出 first=0、last=-1。
+     * @note 低层接口不自动压入裁剪或绘制滚动条，调用方自行配对。
+     */
     float scroll_visible(const Rect& box, int count, float item_h, int* first, int* last);
+    /**
+     * @brief 为已有滚动区域绘制并处理滚动条。
+     * @param box 与滚动区域相同的逻辑视口。
+     * @param content_h 内容总逻辑高度。
+     * @note 与 scroll_visible() 共用偏移；不重复配合已自动收尾的 ScrollScope 使用。
+     */
     void  scroll_bar(const Rect& box, float content_h);
+    /**
+     * @brief 查询区域保存的滚动偏移。
+     * @param box 相同坐标和状态作用域下的视口区域。
+     * @return 逻辑偏移；区域尚未登记时返回 0。
+     */
     float scroll_offset(const Rect& box) const;
+    /**
+     * @brief 将指定固定高度行尽量滚动到视口顶部。
+     * @param box 列表逻辑视口。
+     * @param index 目标零基索引；负数按 0，最终偏移按内容范围钳制。
+     * @param item_h 固定行高，应为正数。
+     * @param count 总行数；负数按 0。
+     * @note 列表末尾可能因剩余内容不足而不能贴到顶部。
+     */
     void  scroll_to_index(const Rect& box, int index, float item_h, int count);
 
+    /**
+     * @brief 内部实现的前置声明，不属于稳定应用扩展接口。
+     */
     struct Impl;
+    /**
+     * @brief 内部实现指针，由 Ui 自身管理；应用不得删除、替换或依赖其结构稳定性。
+     */
     Impl* impl = nullptr;
 
 private:
@@ -1156,13 +3335,36 @@ private:
 // 子控件基于返回值定位。radius、Style().blur(...) 和 Style().background(...) 可调节材质。
 //   GlassPanel panel(64.0f);
 //   Rect r = panel.draw(ui, bounds, 18.0f, Style().blur(14.0f).background(tint));
+/**
+ * @brief 由应用持有拖动状态的玻璃面板；子控件使用 draw() 返回的实际矩形定位。
+ */
 class GlassPanel {
 public:
+    /**
+     * @brief 创建应用持有的可拖动玻璃面板状态。
+     * @param drag_height 顶部拖动区的逻辑高度，默认 72；应为非负值。
+     */
     explicit GlassPanel(float drag_height = 72.0f) : drag_height_(drag_height) {}
 
+    /**
+     * @brief 绘制面板并处理顶部拖动。
+     * @param ui 本帧的所属 Ui，借用至调用结束。
+     * @param bounds 初始位置和尺寸，逻辑像素；后续拖动叠加保存的偏移。
+     * @param radius 圆角半径，默认 12。
+     * @param st 默认 Style()；支持 blur() 和 background() 设置材质。
+     * @return 面板本帧的实际逻辑矩形，子内容须据此定位。
+     * @note 应用须跨帧保留同一面板对象；先绘制背景，再调用，再绘制子内容。
+     */
     Rect draw(Ui& ui, const Rect& bounds, float radius = 12.0f,
               const Style& st = Style());
+    /**
+     * @brief 更新顶部可拖动区高度。
+     * @param height 逻辑高度；负数按 0。
+     */
     void set_drag_height(float height) { drag_height_ = std::max(0.0f, height); }
+    /**
+     * @brief 清除拖动偏移和拖动状态，回到 draw() 提供的 bounds。
+     */
     void reset() { offset_x_ = offset_y_ = 0.0f; dragging_ = false; }
 
 private:
@@ -1177,87 +3379,209 @@ private:
 // =============================================================================
 
 // 窗口配置。C++17 用 WindowConfig cfg; cfg.width = ...; 按需覆盖默认值。
+/**
+ * @brief 创建窗口时复制的配置；尺寸使用逻辑像素，未设置项采用字段初始值。
+ */
 struct WindowConfig {
+    /**
+     * @brief 初始客户区逻辑宽度，默认 1180；提供正值。
+     */
     int         width  = 1180;
+    /**
+     * @brief 初始客户区逻辑高度，默认 760；提供正值。
+     */
     int         height = 760;
+    /**
+     * @brief UTF-8 窗口标题，默认 aino。
+     */
     std::string title  = "aino";
 
     // ---- 图标 ----
     // Windows: .ico; macOS: image or .icns for Dock; X11: _NET_WM_ICON。
     // Wayland 通过 app_id 和桌面 .desktop 文件匹配图标。
+    /**
+     * @brief UTF-8 图标路径，默认空串；Windows 使用 ICO，macOS 使用图像或 ICNS，X11 使用图像；Wayland 以 app_id 匹配桌面图标。
+     */
     std::string icon_path;
 
     // ---- 字体 ----
     // font_path 是字体**文件**（.ttf / .otf），库会先把它注册进本进程，
     // 再按文件里 `name` 表写着的家族名排版 —— 所以不用手工填家族名。
     // 只填 font_family 则使用系统已安装的家族名。两个都填时：先注册文件，
-    // 家族名以文件为准；注册失败才退回 font_family。
+    // 家族名以文件解析结果为准；解析失败才退回 font_family。
     // Linux 不注册字体文件；解析出的家族名仍通过 fontconfig 匹配。
+    /**
+     * @brief 可选 TTF/OTF 字体文件的 UTF-8 路径，默认空串；优先从文件解析家族名，解析失败沿用 font_family。Windows/macOS 尝试进程内注册，Linux 仅通过 fontconfig 匹配家族，不注册文件。
+     */
     std::string font_path;
+    /**
+     * @brief 比例字体家族，默认空串使用平台默认；与 font_path 同时设置时有效文件的家族名优先。
+     */
     std::string font_family;            // 空 = 平台默认无衬线
+    /**
+     * @brief 等宽字体家族，默认空串使用平台等宽字体。
+     */
     std::string font_family_mono;       // 空 = Consolas / 平台等宽
 
     // ---- 尺寸约束（逻辑像素；0 = 不限制）----
     // 只填 min 就是"不许拖得比这更小"，两个都不填就是随便拖。
+    /**
+     * @brief 最小逻辑宽度，默认 0 不限制；设置时应不大于有效 max_width。
+     */
     int min_width  = 0;
+    /**
+     * @brief 最小逻辑高度，默认 0 不限制；设置时应不大于有效 max_height。
+     */
     int min_height = 0;
+    /**
+     * @brief 最大逻辑宽度，默认 0 不限制；非零时应不小于 min_width。
+     */
     int max_width  = 0;
+    /**
+     * @brief 最大逻辑高度，默认 0 不限制；非零时应不小于 min_height。
+     */
     int max_height = 0;
 
     // 关掉后去掉可拖拽的边框与最大化按钮（X11 上只能靠 WM 尊重 size hints）。
+    /**
+     * @brief 是否允许用户调整窗口尺寸，默认 true；Linux 的最终行为由窗口管理器或 compositor 决定。
+     */
     bool resizable = true;
 
     // 首次显示时居中到当前显示器的工作区（不含任务栏）。
+    /**
+     * @brief 首次显示时请求在工作区居中，默认 true；Wayland 不允许应用指定窗口位置。
+     */
     bool center = true;
 
     // Windows：关掉后不声明进程 DPI 感知，由系统缩放；只有第一个窗口说了算。
     // Linux：关掉后固定以 1 倍栅格绘制；Wayland 的输出缩放由 compositor 协调。
+    /**
+     * @brief 是否使用 HiDPI 绘制，默认 true；Windows 的进程 DPI 模式由首个窗口确定，Linux false 使用 1 倍栅格，macOS false 不启用 Retina 比例。
+     */
     bool high_dpi = true;
 
-    /** @brief UI 线程收到系统关闭请求时调用；返回 false 取消关闭。 */
-    std::function<bool()> close_requested;
-
-    /** @brief Wayland 的桌面标识，应与 .desktop 文件名一致；其他后端忽略。 */
+    /**
+     * @brief Wayland 桌面标识，默认 aino；应与 .desktop 文件名一致，其他后端忽略。
+     */
     std::string app_id = "aino";
 };
 
-/** @brief 原生窗口与事件循环；除 wake()/close() 外，在所属 UI 线程操作。
- * macOS 必须使用主线程；后台调用者须在窗口析构前结束。
+/**
+ * @brief 拥有原生窗口、Ui 和事件循环的非复制对象。
+ * @note 除 wake()/close() 外，方法仅在所属 UI 线程调用；macOS 必须在主线程创建与运行。
+ * @note 析构前须结束所有可能调用窗口的后台任务；不要在自身绘制回调内销毁窗口。
  */
 class Window {
 public:
+    /**
+     * @brief 按配置创建原生窗口及绘制资源。
+     * @param cfg 创建时复制的配置；之后改变原 cfg 不影响窗口。
+     * @note 创建后用 ok() 判断是否成功；macOS 必须位于主线程。
+     */
     explicit Window(const WindowConfig& cfg);
+    /**
+     * @brief 关闭并释放原生窗口、Ui 与后端资源。
+     * @note 在所属 UI 线程销毁；先停止并等待所有访问窗口的后台线程，不能从本窗口绘制回调内销毁。
+     */
     ~Window();
+    /**
+     * @brief 禁止复制原生窗口及事件循环。
+     */
     Window(const Window&) = delete;
+    /**
+     * @brief 禁止复制赋值。
+     */
     Window& operator=(const Window&) = delete;
+    /**
+     * @brief 禁止移动窗口，后台通知和平台回调依赖稳定对象地址。
+     */
     Window(Window&&) = delete;
+    /**
+     * @brief 禁止移动赋值。
+     */
     Window& operator=(Window&&) = delete;
 
+    /**
+     * @brief 查询原生窗口是否创建成功。
+     * @return 可正常使用窗口时为 true；失败为 false。
+     */
     bool ok() const;                   // 创建是否成功
+    /**
+     * @brief 取得本窗口持有的 Ui。
+     * @return 借用引用，生命周期不超过窗口。
+     * @note 仅窗口 UI 线程使用；不能把该引用交给后台线程绘制。
+     */
     Ui&  ui();
 
+    /**
+     * @brief 复制并应用本窗口主题。
+     * @param t 完整主题值。
+     * @note 同值主题不重复更新；字体家族改变会重配字体缓存。
+     */
     void set_theme(const Theme& t);
+    /**
+     * @brief 更新原生窗口标题。
+     * @param title UTF-8 标题，调用后由窗口复制保存。
+     */
     void set_title(const std::string& title);
+    /**
+     * @brief 请求调整客户区逻辑尺寸。
+     * @param width 新的逻辑宽度，提供正值。
+     * @param height 新的逻辑高度，提供正值。
+     * @note 实际尺寸受系统、尺寸约束和 compositor 配置影响；以 width()/height() 为准。
+     */
     void set_size(int width, int height);
+    /**
+     * @brief 读取当前客户区逻辑宽度。
+     * @return 已除以 DPI 缩放的逻辑像素宽度。
+     */
     int  width() const;
+    /**
+     * @brief 读取当前客户区逻辑高度。
+     * @return 已除以 DPI 缩放的逻辑像素高度。
+     */
     int  height() const;
+    /**
+     * @brief 读取当前逻辑到物理像素的缩放。
+     * @return 例如 1.5 表示 150%；可随窗口所在显示器变化。
+     */
     float dpi_scale() const;
+    /**
+     * @brief 查询窗口是否已停止运行。
+     * @return 收到关闭请求或窗口循环结束时为 true。
+     */
     bool should_close() const;
+    /**
+     * @brief 请求关闭此窗口并唤醒事件循环。
+     * @note 可跨线程调用；不会自动关闭同线程的其它窗口，也不等于立刻析构。后台调用须在窗口析构前结束。
+     */
     void close();
-    /** @brief 在 UI 线程请求恢复并激活窗口；系统可能限制后台抢占焦点。 */
-    void activate();
 
     // 请求下一帧。帧回调内会忽略此调用；帧外的主线程更新可使用它。
     // 跨线程叫醒主循环请使用 wake()。
+    /**
+     * @brief 在所属 UI 线程的帧外请求一次重绘。
+     * @note 帧回调内忽略；不会从后台安全唤醒等待，跨线程使用 wake()。
+     */
     void request_repaint();
 
     // 唤醒阻塞的主循环并请求一帧，可跨线程调用；应用数据仍须自行同步。
     // 不调用 Xlib/AppKit；后台线程须在窗口析构前结束，不要分离捕获窗口引用的线程。
+    /**
+     * @brief 跨线程唤醒主循环并请求绘制。
+     * @note 只负责通知；应用数据仍需自行同步。窗口必须存活，析构前停止并等待后台调用者。
+     */
     void wake();
 
     // 常驻动画（spinner / 光标闪烁 / hover 插值）的重绘帧率上限，默认 60fps。
     // 软件光栅化下，一个"一直在动"的组件会让整窗每帧重画；窗口越大越贵。
     // 把它调到 30 或 20 能近乎线性地砍掉这部分 CPU（代价：动画略顿）。
+    /**
+     * @brief 设置持续动画的重绘频率上限。
+     * @param fps 目标上限，默认初值 60，设置时钳制到 1..240。
+     * @note 同时重置移动反馈的上限；不会创建无条件绘制循环，仍按事件和动画需求排帧。
+     */
     void set_anim_fps(float fps);
 
     // 指针移动时的悬停反馈帧率上限，默认跟着 set_anim_fps（60fps）。
@@ -1266,44 +3590,94 @@ public:
     // 只有指针真的移动、而且**悬停目标变了**才会排帧 —— 在同一个按钮上抖鼠标
     // 是 0 帧，扫过一排条目是满刷新率。所以这个上限平时根本碰不到，只有
     // "鼠标持续高速划过大量控件"时才会生效。想更省电可以调到 30。
+    /**
+     * @brief 设置指针移动反馈的重绘频率上限。
+     * @param fps 目标上限，钳制到 1..240；初始跟随动画上限。
+     * @note 不改变动画频率；没有输入与动画时仍等待事件。
+     */
     void set_move_fps(float fps);
 
     // 关掉"指针在同一控件内移动就不重绘"的优化。默认开启。
     // 只有一种应用需要关：帧回调里画了跟着指针跑、又不经过任何控件的东西
     // （自定义准星、拖影、画板笔迹）。
+    /**
+     * @brief 设置同一控件内移动指针时跳过重绘的优化。
+     * @param on 默认 true；false 使准星、画板等可按指针移动更新。
+     * @note 只关闭悬停跳帧，不会使空闲窗口持续绘制。
+     */
     void set_hover_skip(bool on);
 
     // 主循环：事件驱动。有事件就处理，没事件就阻塞在内核等待 —— 空闲 0% CPU。
     // frame 回调只在"需要重绘"时被调用，所以它可以放心地重建整个 UI。
+    /**
+     * @brief 运行当前线程的事件驱动主循环。
+     * @param frame 需要绘制时调用的回调，收到本窗口 Ui；引用状态须保持至循环结束。
+     * @note 自动 begin/end/present；无事件及动画时等待。不可在绘制回调中嵌套运行或销毁窗口，macOS 只在主线程运行。
+     */
     void run(const std::function<void(Ui&)>& frame);
-    /** @brief 注册同线程子窗口的绘制回调，由该线程正在运行的 run() 派发。
-     * @note 按值持有回调。窗口及回调状态必须在所属 UI 线程销毁，不能在自身回调中销毁窗口。
-     * macOS 的窗口与事件循环必须位于主线程；清空回调可停止自动绘制。
+    /**
+     * @brief 注册同线程多窗口的持久绘制回调。
+     * @param frame 按值保存的回调；空回调停止自动绘制。
+     * @note 由此线程正在运行的 run() 派发；被引用的状态须保持至注销回调或窗口销毁，销毁须在所属 UI 线程。
      */
     void set_frame_callback(std::function<void(Ui&)> frame);
 
     // 单步：给需要自己控制循环的人用
+    /**
+     * @brief 单步处理一批平台事件。
+     * @return 窗口仍运行为 true；已关闭为 false。
+     * @note 自管事件循环时与 render() 配合；只处理事件，不自动替代业务绘制。
+     */
     bool poll();                       // 处理一批消息，返回是否仍存活
+    /**
+     * @brief 使用已注册的绘制回调同步渲染一帧。
+     * @note 仅所属 UI 线程，不可嵌套 render()；通常由 run() 调度。
+     */
     void render();
+    /**
+     * @brief 使用指定回调同步绘制并呈现一帧。
+     * @param frame 本次绘制回调；引用只需保持至此调用结束。
+     * @note 包含 begin_frame()/end_frame()/present；不能在正在执行的帧内再次调用。
+     */
     void render(const std::function<void(Ui&)>& frame); // 同步绘制一帧，含 begin/end/present
 
     // 剪贴板（input 组件的复制粘贴用）
-    /** @brief 写入系统剪贴板；失败返回 false，调用者应保留原始内容。 */
+    /**
+     * @brief 尝试写入系统文本剪贴板。
+     * @param text UTF-8 文本。
+     * @return 写入成功为 true；失败为 false，调用方须保留原内容。
+     * @note 只能在 UI 线程调用；Linux 桌面可能要求有效输入 serial 或焦点，写入失败不能据此删除选区。
+     */
     bool try_set_clipboard(const std::string& text);
-    /** @brief 在窗口线程交付剪贴板内容；不阻塞等待 X11/Wayland 数据，失败交付空串。
-     * 每个窗口只保留一个请求；销毁窗口会取消回调。
+    /**
+     * @brief 请求文本剪贴板并在窗口线程回调。
+     * @param complete 接收 UTF-8 字符串的回调；失败时收到空串。
+     * @note X11/Wayland 接收不阻塞等待；每窗口只保留一个待交付请求，新请求替代旧请求，销毁窗口会取消。回调可能当场或稍后执行，捕获对象须保持有效。
      */
     void request_clipboard(std::function<void(std::string)> complete);
+    /**
+     * @brief 同步读取系统文本剪贴板。
+     * @return UTF-8 文本；失败或没有支持的文本格式返回空串。
+     * @note Linux 上可等待协议数据而阻塞 UI；交互路径优先 request_clipboard()，不能从空串区分失败和空内容。
+     */
     std::string clipboard() const;
 
+    /**
+     * @brief 原生窗口内部实现的前置声明，不是稳定公共扩展接口。
+     */
     struct Impl;
+    /**
+     * @brief 内部实现指针，由 Window 自身管理；不得自行删除、替换或跨线程访问。
+     */
     Impl* impl = nullptr;
 };
 
 /**
- * @brief 在创建窗口之前调用；处理短时系统图标解码子进程，并为普通启动启用隔离。
- * @return -1 表示继续应用启动，非负值表示工作进程已处理，应立即作为退出码返回。
- * @note Linux 复用当前可执行文件；其他平台返回 -1。未接入的应用保持进程内解码。
+ * @brief 在创建任何窗口前处理系统图标解码工作进程入口。
+ * @param argc main() 接收的原始参数数量。
+ * @param argv main() 接收的原始参数数组；调用期间有效。
+ * @return -1 表示继续正常启动；非负值表示工作进程已处理，立即将其作为进程退出码。
+ * @note Linux 可复用当前可执行文件隔离图标解码；其他平台返回 -1。未接入应用继续使用进程内解码。
  */
 int system_icon_worker_entry(int argc, char** argv);
 
@@ -1426,6 +3800,13 @@ template<class Fn> struct ScopeExit {
 //  8.1  基础工具
 // =============================================================================
 
+/**
+ * @brief 将有限浮点值限制到闭区间。
+ * @param v 待限制值。
+ * @param lo 下限，应不大于 hi。
+ * @param hi 上限。
+ * @return 区间内的值；不处理 NaN。
+ */
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 // 表格单元格是不是"数字"：可选正负号 + 数字 + 小数点 + 千分位 + 结尾的 %/单位。
@@ -1452,6 +3833,13 @@ inline bool looks_numeric(const std::string& s) {
     return true;
 }
 inline int   clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+/**
+ * @brief 对两个浮点值线性插值。
+ * @param a 起点。
+ * @param b 终点。
+ * @param t 插值比例，通常 0..1；不钳制，允许外推。
+ * @return a + (b-a)*t。
+ */
 inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 
 // FNV-1a 64 位：给立即模式的组件生成稳定 ID
@@ -1473,7 +3861,7 @@ inline uint64_t make_id(const char* kind, const Rect& r, uint64_t extra = 0) {
 }
 
 // -----------------------------------------------------------------------------
-//  UTF-8 <-> 码点（文本编辑必须按码点走，否则中文会被截断）
+//  UTF-8 与码点转换；字素编辑边界见下方 GraphemeMap。
 // -----------------------------------------------------------------------------
 inline int utf8_decode_n(const char* s, size_t avail, uint32_t* out) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
@@ -1505,6 +3893,12 @@ inline int utf8_encode(uint32_t cp, char* out) {
     out[2] = char(0x80 | ((cp >> 6) & 0x3F)); out[3] = char(0x80 | (cp & 0x3F));
     return 4;
 }
+/**
+ * @brief 将 UTF-8 文本解码为 Unicode 码点序列。
+ * @param s UTF-8 输入，调用期间借用。
+ * @return 独立持有的码点数组；非法序列以 U+FFFD 替代。
+ * @note 码点不等于用户感知字符；编辑边界使用 utf8_*grapheme 工具。
+ */
 inline std::vector<uint32_t> utf8_codepoints(const std::string& s) {
     std::vector<uint32_t> cps;
     size_t i = 0;
@@ -1516,6 +3910,13 @@ inline std::vector<uint32_t> utf8_codepoints(const std::string& s) {
     }
     return cps;
 }
+/**
+ * @brief 将码点数组的指定片段编码为 UTF-8。
+ * @param cps Unicode 标量值数组；调用方须排除 surrogate 和超出 U+10FFFF 的值。
+ * @param from 起始码点下标，默认 0；不应超过数组长度。
+ * @param count 编码数量，默认 SIZE_MAX 表示至末尾；有限值须保证 from+count 不溢出。
+ * @return 独立持有的 UTF-8 字符串，范围末端截到数组长度。
+ */
 inline std::string utf8_from_codepoints(const std::vector<uint32_t>& cps, size_t from = 0, size_t count = SIZE_MAX) {
     std::string out;
     char buf[8];
@@ -1529,6 +3930,12 @@ inline std::string utf8_from_codepoints(const std::vector<uint32_t>& cps, size_t
 // 码点计数：单遍扫描，**不分配**。老实现是 utf8_codepoints(s).size()，每调一次
 // 就要为整串分配一个 uint32 数组 —— 输入框/多行文本框每帧都调它，20 万字的文档
 // 每帧白分配 800 KB。前进步长只由首字节决定，与 utf8_codepoints 的计数完全一致。
+/**
+ * @brief 不分配临时数组地统计 UTF-8 码点数。
+ * @param s 有效 UTF-8 输入。
+ * @return 码点数；不合并组合符号、emoji ZWJ 等字素。
+ * @note 按首字节前进，不提供严格 UTF-8 验证；输入规模须能用 int 表示计数。
+ */
 inline int utf8_count(const std::string& s) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
     const size_t n = s.size();
@@ -1546,10 +3953,229 @@ inline int utf8_count(const std::string& s) {
     return count;
 }
 // 取第 idx 个码点之前的字节偏移
+/**
+ * @brief 将码点位置转换为 UTF-8 字节偏移。
+ * @param s UTF-8 输入。
+ * @param idx 零基码点位置；非正数返回 0，超过码点数返回末尾。
+ * @return 第 idx 个码点之前的字节偏移，可等于 s.size()。
+ */
 inline size_t utf8_byte_offset(const std::string& s, int idx) {
     size_t i = 0; int k = 0;
     while (i < s.size() && k < idx) { uint32_t cp; i += size_t(utf8_decode_n(s.c_str() + i, s.size() - i, &cp)); ++k; }
     return i;
+}
+
+inline bool unicode_in_range(uint32_t cp, uint32_t first, uint32_t last) {
+    return cp >= first && cp <= last;
+}
+inline bool unicode_grapheme_extend(uint32_t cp) {
+    return unicode_in_range(cp, 0x0300, 0x036F) || unicode_in_range(cp, 0x0483, 0x0489)
+        || unicode_in_range(cp, 0x0591, 0x05BD) || cp == 0x05BF
+        || unicode_in_range(cp, 0x05C1, 0x05C2) || unicode_in_range(cp, 0x05C4, 0x05C5)
+        || cp == 0x05C7 || unicode_in_range(cp, 0x0610, 0x061A)
+        || unicode_in_range(cp, 0x064B, 0x065F) || cp == 0x0670
+        || unicode_in_range(cp, 0x06D6, 0x06ED) || cp == 0x0711
+        || unicode_in_range(cp, 0x0730, 0x074A) || unicode_in_range(cp, 0x07A6, 0x07B0)
+        || unicode_in_range(cp, 0x0816, 0x082D) || unicode_in_range(cp, 0x0859, 0x085B)
+        || unicode_in_range(cp, 0x08D3, 0x0902) || unicode_in_range(cp, 0x093A, 0x093C)
+        || unicode_in_range(cp, 0x0941, 0x0948) || cp == 0x094D
+        || unicode_in_range(cp, 0x0951, 0x0957) || unicode_in_range(cp, 0x0962, 0x0963)
+        || unicode_in_range(cp, 0x0981, 0x0981) || cp == 0x09BC
+        || unicode_in_range(cp, 0x09C1, 0x09C4) || cp == 0x09CD
+        || unicode_in_range(cp, 0x0A01, 0x0A02) || cp == 0x0A3C
+        || unicode_in_range(cp, 0x0A41, 0x0A51) || cp == 0x0A4D
+        || unicode_in_range(cp, 0x0ABC, 0x0ACD) || unicode_in_range(cp, 0x0B3C, 0x0B4D)
+        || unicode_in_range(cp, 0x0C3E, 0x0C56) || unicode_in_range(cp, 0x0D3B, 0x0D4D)
+        || unicode_in_range(cp, 0x0E31, 0x0E4E) || unicode_in_range(cp, 0x0F18, 0x0FBC)
+        || unicode_in_range(cp, 0x102D, 0x103E) || unicode_in_range(cp, 0x135D, 0x135F)
+        || unicode_in_range(cp, 0x1712, 0x1734) || unicode_in_range(cp, 0x17B4, 0x17D3)
+        || unicode_in_range(cp, 0x180B, 0x180D) || unicode_in_range(cp, 0x1885, 0x1886)
+        || unicode_in_range(cp, 0x1AB0, 0x1AFF) || unicode_in_range(cp, 0x1DC0, 0x1DFF)
+        || unicode_in_range(cp, 0x20D0, 0x20FF) || unicode_in_range(cp, 0xFE00, 0xFE0F)
+        || unicode_in_range(cp, 0xFE20, 0xFE2F) || unicode_in_range(cp, 0x1F3FB, 0x1F3FF)
+        || unicode_in_range(cp, 0xE0100, 0xE01EF) || unicode_in_range(cp, 0xE0020, 0xE007F)
+        || cp == 0x200C;
+}
+inline bool unicode_grapheme_spacing_mark(uint32_t cp) {
+    return cp == 0x0903 || unicode_in_range(cp, 0x093B, 0x0940)
+        || unicode_in_range(cp, 0x0949, 0x094C) || unicode_in_range(cp, 0x0982, 0x0983)
+        || unicode_in_range(cp, 0x09BE, 0x09C0) || unicode_in_range(cp, 0x09C7, 0x09C8)
+        || unicode_in_range(cp, 0x09CB, 0x09CC) || unicode_in_range(cp, 0x0A3E, 0x0A40)
+        || unicode_in_range(cp, 0x0ABE, 0x0AC0) || unicode_in_range(cp, 0x0AC9, 0x0ACC)
+        || unicode_in_range(cp, 0x0B3E, 0x0B40) || unicode_in_range(cp, 0x0B47, 0x0B4C)
+        || unicode_in_range(cp, 0x0BBE, 0x0BCC) || unicode_in_range(cp, 0x0C01, 0x0C03)
+        || unicode_in_range(cp, 0x0C41, 0x0C44) || unicode_in_range(cp, 0x0D3E, 0x0D4C)
+        || unicode_in_range(cp, 0x0F3E, 0x0F3F) || unicode_in_range(cp, 0x102B, 0x102C)
+        || unicode_in_range(cp, 0x17B6, 0x17C8) || unicode_in_range(cp, 0x1A19, 0x1A1B);
+}
+inline bool unicode_grapheme_prepend(uint32_t cp) {
+    return unicode_in_range(cp, 0x0600, 0x0605) || cp == 0x06DD || cp == 0x070F
+        || cp == 0x0890 || cp == 0x0891 || cp == 0x08E2 || cp == 0x0D4E
+        || cp == 0x110BD || cp == 0x110CD || unicode_in_range(cp, 0x111C2, 0x111C3)
+        || unicode_in_range(cp, 0x11A3A, 0x11A3E);
+}
+inline bool unicode_grapheme_ri(uint32_t cp) { return unicode_in_range(cp, 0x1F1E6, 0x1F1FF); }
+inline bool unicode_extended_pictographic(uint32_t cp) {
+    return unicode_in_range(cp, 0x1F000, 0x1FAFF) || unicode_in_range(cp, 0x2600, 0x27BF)
+        || unicode_in_range(cp, 0x2300, 0x23FF);
+}
+inline bool unicode_grapheme_control(uint32_t cp) {
+    return cp == '\r' || cp == '\n' || cp < 0x20 || unicode_in_range(cp, 0x7F, 0x9F)
+        || cp == 0x2028 || cp == 0x2029;
+}
+inline bool unicode_hangul_l(uint32_t cp) {
+    return unicode_in_range(cp, 0x1100, 0x115F) || unicode_in_range(cp, 0xA960, 0xA97C);
+}
+inline bool unicode_hangul_v(uint32_t cp) {
+    return unicode_in_range(cp, 0x1160, 0x11A7) || unicode_in_range(cp, 0xD7B0, 0xD7C6);
+}
+inline bool unicode_hangul_t(uint32_t cp) {
+    return unicode_in_range(cp, 0x11A8, 0x11FF) || unicode_in_range(cp, 0xD7CB, 0xD7FB);
+}
+inline bool unicode_hangul_lv(uint32_t cp) {
+    return unicode_in_range(cp, 0xAC00, 0xD7A3) && ((cp - 0xAC00) % 28u == 0);
+}
+inline bool unicode_hangul_lvt(uint32_t cp) {
+    return unicode_in_range(cp, 0xAC00, 0xD7A3) && ((cp - 0xAC00) % 28u != 0);
+}
+inline bool unicode_grapheme_virama(uint32_t cp) {
+    switch (cp) {
+    case 0x094D: case 0x09CD: case 0x0A4D: case 0x0ACD: case 0x0B4D: case 0x0BCD:
+    case 0x0C4D: case 0x0CCD: case 0x0D3B: case 0x0D3C: case 0x0D4D: case 0x0DCA:
+    case 0x1039: case 0x17D2: case 0x1A60: case 0x1B44: case 0xA806: case 0xA8C4:
+    case 0xA953: case 0xAAF6: case 0xABED: case 0x10A3F: case 0x11046: case 0x1107F:
+    case 0x11133: case 0x111C0: case 0x11235: case 0x1134D: case 0x11442: case 0x114C2:
+    case 0x115BF: case 0x1163F: case 0x116B6: case 0x1172B: case 0x11839: case 0x1193D:
+    case 0x119E0: case 0x11A34: case 0x11A47: case 0x11A99: case 0x11C3F: case 0x11D44:
+    case 0x11D45: case 0x11D97: return true;
+    default: return false;
+    }
+}
+
+struct GraphemeMap {
+    std::vector<uint32_t> codepoints;
+    std::vector<size_t> byte_offsets;
+    std::vector<size_t> boundaries;
+
+    explicit GraphemeMap(const std::string& text) {
+        byte_offsets.push_back(0);
+        size_t byte = 0;
+        while (byte < text.size()) {
+            uint32_t cp = 0;
+            const int n = utf8_decode_n(text.c_str() + byte, text.size() - byte, &cp);
+            byte += size_t(std::max(n, 1));
+            codepoints.push_back(cp);
+            byte_offsets.push_back(byte);
+        }
+        boundaries.push_back(0);
+        for (size_t i = 1; i < codepoints.size(); ++i) {
+            const uint32_t prev = codepoints[i - 1], cur = codepoints[i];
+            bool split = true;
+            if (prev == '\r' && cur == '\n') split = false;
+            else if (unicode_grapheme_control(prev) || unicode_grapheme_control(cur)) split = true;
+            else if (unicode_hangul_l(prev) && (unicode_hangul_l(cur) || unicode_hangul_v(cur)
+                     || unicode_hangul_lv(cur) || unicode_hangul_lvt(cur))) split = false;
+            else if ((unicode_hangul_lv(prev) || unicode_hangul_v(prev))
+                     && (unicode_hangul_v(cur) || unicode_hangul_t(cur))) split = false;
+            else if ((unicode_hangul_lvt(prev) || unicode_hangul_t(prev)) && unicode_hangul_t(cur)) split = false;
+            else if (unicode_grapheme_extend(cur) || cur == 0x200D || unicode_grapheme_spacing_mark(cur)) split = false;
+            else if (unicode_grapheme_prepend(prev)) split = false;
+            else if (prev == 0x200D && unicode_extended_pictographic(cur)) {
+                size_t j = i - 1;
+                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
+                if (j > 0 && unicode_extended_pictographic(codepoints[j - 1])) split = false;
+            } else if (unicode_grapheme_ri(prev) && unicode_grapheme_ri(cur)) {
+                size_t count = 0, j = i;
+                while (j > 0 && unicode_grapheme_ri(codepoints[j - 1])) { ++count; --j; }
+                split = (count % 2u) == 0u;
+            } else if (unicode_grapheme_virama(prev)) {
+                split = false;
+            } else {
+                size_t j = i;
+                while (j > 0 && unicode_grapheme_extend(codepoints[j - 1])) --j;
+                if (j > 0 && unicode_grapheme_virama(codepoints[j - 1])) split = false;
+            }
+            if (split) boundaries.push_back(i);
+        }
+        if (boundaries.back() != codepoints.size()) boundaries.push_back(codepoints.size());
+    }
+
+    int count() const { return int(boundaries.size()) - 1; }
+    size_t codepoint_offset(int unit) const {
+        return boundaries[size_t(std::clamp(unit, 0, count()))];
+    }
+    size_t byte_offset(int unit) const { return byte_offsets[codepoint_offset(unit)]; }
+    int snap_codepoint(int cp, bool round_up = false) const {
+        return int(codepoint_offset(unit_from_codepoint(cp, round_up)));
+    }
+    int previous_codepoint(int cp) const {
+        const int unit = unit_from_codepoint(cp);
+        return int(codepoint_offset(cp == int(codepoint_offset(unit)) ? unit - 1 : unit));
+    }
+    int next_codepoint(int cp) const {
+        const int unit = unit_from_codepoint(cp, true);
+        return int(codepoint_offset(cp == int(codepoint_offset(unit)) ? unit + 1 : unit));
+    }
+    int unit_from_codepoint(int cp, bool round_up = false) const {
+        cp = std::clamp(cp, 0, int(codepoints.size()));
+        const auto it = std::lower_bound(boundaries.begin(), boundaries.end(), size_t(cp));
+        const int hi = int(it - boundaries.begin());
+        if (it != boundaries.end() && *it == size_t(cp)) return hi;
+        return round_up ? hi : std::max(0, hi - 1);
+    }
+    int unit_from_byte(size_t byte, bool round_up = false) const {
+        const auto it = std::lower_bound(byte_offsets.begin(), byte_offsets.end(), byte);
+        return unit_from_codepoint(int(it - byte_offsets.begin()), round_up);
+    }
+};
+
+/**
+ * @brief 统计库内分段规则识别的字素数。
+ * @param text 有效 UTF-8 输入，规模须能用 int 表示码点和字素数量。
+ * @return 用户编辑单元数；空串为 0。
+ * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
+ */
+inline int utf8_grapheme_count(const std::string& text) { return GraphemeMap(text).count(); }
+/**
+ * @brief 将字素下标转换为 UTF-8 字节偏移。
+ * @param text 有效 UTF-8 输入。
+ * @param unit 零基字素位置；钳制到 0..字素总数。
+ * @return 对应字素之前的字节偏移；末尾位置为 text.size()。
+ * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
+ */
+inline size_t utf8_grapheme_byte_offset(const std::string& text, int unit) {
+    return GraphemeMap(text).byte_offset(unit);
+}
+/**
+ * @brief 把码点位置吸附到字素边界。
+ * @param text 有效 UTF-8 输入。
+ * @param cp 码点位置，非字节偏移；先钳制到文本范围。
+ * @param round_up 默认 false 向前取边界；true 向后取边界，已在边界上则不变。
+ * @return 吸附后的码点位置。
+ * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
+ */
+inline int utf8_snap_grapheme(const std::string& text, int cp, bool round_up = false) {
+    return GraphemeMap(text).snap_codepoint(cp, round_up);
+}
+/**
+ * @brief 取得前一个字素编辑边界。
+ * @param text 有效 UTF-8 输入。
+ * @param cp 当前码点位置，非字节偏移；调用方应提供 0..码点总数。
+ * @return 边界的码点位置；已达相应文本端点时保持端点，位于字素内部时返回该方向最近的边界。
+ * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
+ */
+inline int utf8_previous_grapheme(const std::string& text, int cp) {
+    return GraphemeMap(text).previous_codepoint(cp);
+}
+/**
+ * @brief 取得后一个字素编辑边界。
+ * @param text 有效 UTF-8 输入。
+ * @param cp 当前码点位置，非字节偏移；调用方应提供 0..码点总数。
+ * @return 边界的码点位置；已达相应文本端点时保持端点，位于字素内部时返回该方向最近的边界。
+ * @note 采用库内字素分段规则，覆盖常见组合字符、emoji ZWJ 与旗帜等；不承诺完整 Unicode 标准覆盖或双向文字视觉顺序。每次调用构建临时映射，避免在逐字符热循环中反复调用。
+ */
+inline int utf8_next_grapheme(const std::string& text, int cp) {
+    return GraphemeMap(text).next_codepoint(cp);
 }
 
 // -----------------------------------------------------------------------------
@@ -1660,24 +4286,62 @@ inline uint32_t pack_opaque(const Color& c) {
     return v;
 }
 
+/**
+ * @brief 借用物理像素缓冲和平台绘制句柄的底层画布。
+ * @note 仅在 AINO_IMPLEMENTATION 单元可见，并以 aino::Canvas 导出；不拥有 px 或平台资源。调用方保证缓冲生命周期、尺寸、stride 和平台通道布局正确；随所属窗口在 UI 线程使用。
+ */
 struct Canvas {
+    /**
+     * @brief 可写像素缓冲的借用指针，默认 nullptr；绘制前须绑定足够的四通道存储。
+     */
     uint8_t* px = nullptr;
-    int w = 0, h = 0;
+    int w = 0 /**< @brief 画布物理像素宽度，默认 0。 */, h = 0 /**< @brief 画布物理像素高度，默认 0。 */;
+    /**
+     * @brief 相邻两行起点的字节距离，默认 0；绘制前须至少为 w*4。
+     */
     int stride = 0;                 // 字节
+    /**
+     * @brief 平台绘制上下文的借用句柄，默认 nullptr；具体类型依后端而定，不得自行释放。
+     */
     void*  platform_dc = nullptr;   // Windows: HDC; macOS: CGContextRef; X11: Display*
+    /**
+     * @brief X11 GC 的借用句柄，默认 nullptr；其他平台不使用。
+     */
     void*  platform_gc = nullptr;   // X11: GC
 
     // 裁剪区（物理像素）。clipped=false 时是整块画布。
+    /**
+     * @brief 是否启用物理像素裁剪，默认 false 表示整个画布。
+     */
     bool clipped = false;
-    int clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+    int clip_x0 = 0 /**< @brief 含左边界，默认 0。 */, clip_y0 = 0 /**< @brief 含上边界，默认 0。 */, clip_x1 = 0 /**< @brief 不含右边界，默认 0。 */, clip_y1 = 0 /**< @brief 不含下边界，默认 0。 */;
 
+    /**
+     * @brief 替换当前物理像素裁剪范围。
+     * @param x0 含左边界。
+     * @param y0 含上边界。
+     * @param x1 不含右边界。
+     * @param y1 不含下边界。
+     * @note 边界分别钳制到画布内；不是裁剪栈，也不与旧范围求交。
+     */
     inline void set_clip(int x0, int y0, int x1, int y1) {
         clipped = true;
         clip_x0 = clampi(x0, 0, w); clip_y0 = clampi(y0, 0, h);
         clip_x1 = clampi(x1, 0, w); clip_y1 = clampi(y1, 0, h);
     }
+    /**
+     * @brief 关闭当前裁剪，恢复整块画布范围。
+     */
     inline void clear_clip() { clipped = false; }
 
+    /**
+     * @brief 在边界与裁剪范围内混合一个物理像素。
+     * @param x 物理像素列。
+     * @param y 物理像素行。
+     * @param c 非预乘源色。
+     * @param coverage 覆盖率，应为 0..1。
+     * @note 目标 alpha 始终写为 255；画布须已绑定有效缓冲。
+     */
     inline void blend(int x, int y, const Color& c, float coverage) {
         if (x < 0 || y < 0 || x >= w || y >= h) return;
         if (clipped && (x < clip_x0 || x >= clip_x1 || y < clip_y0 || y >= clip_y1)) return;
@@ -1696,6 +4360,14 @@ struct Canvas {
     }
 
     // 不透明色整行快填（尊重裁剪区）。常用于圆角矩形的实心内区。
+    /**
+     * @brief 以不透明 RGB 快速填充一行片段。
+     * @param y 物理像素行。
+     * @param x0 含起始列。
+     * @param x1 不含结束列；不大于 x0 时不绘制。
+     * @param c 非预乘源色。
+     * @note 忽略源色 alpha；自动裁到画布和当前裁剪范围。
+     */
     inline void fill_row_fast(int y, int x0, int x1, const Color& c) {
         if (y < 0 || y >= h) return;
         if (clipped) {
@@ -1728,6 +4400,15 @@ struct Canvas {
     //
     // 用 0..256 的定点 alpha（而不是 0..255）是为了让"全覆盖"能整除干净：
     // 反色分量乘 (256-sa)，结果右移 8 位正好还原，不需要再判一次 sa==255。
+    /**
+     * @brief 混合整行片段，减少逐像素边界检查。
+     * @param y 物理像素行。
+     * @param x0 含起始列。
+     * @param x1 不含结束列；不大于 x0 时不绘制。
+     * @param c 非预乘源色。
+     * @param coverage 统一覆盖率，默认 1；应为 0..1。
+     * @note 自动裁到画布和当前裁剪范围，目标 alpha 为 255。
+     */
     inline void blend_row(int y, int x0, int x1, const Color& c, float coverage = 1.0f) {
         if (y < 0 || y >= h) return;
         if (clipped) {
@@ -1754,6 +4435,14 @@ struct Canvas {
 
     // 覆盖率恒为 1 的整行填充。只有不透明色才能走 memcpy 式的快填 ——
     // 半透明色覆盖率 1 也还是"混合"，必须逐像素 blend，否则会把颜色写实。
+    /**
+     * @brief 按源色 alpha 填充完整覆盖率的行片段。
+     * @param y 物理像素行。
+     * @param x0 含起始列。
+     * @param x1 不含结束列；不大于 x0 时不绘制。
+     * @param c 非预乘源色。
+     * @note 不透明色走快速填充；半透明色混合。自动处理画布边界和裁剪。
+     */
     inline void fill_row_opaque(int y, int x0, int x1, const Color& c) {
         if (c.a == 255) { fill_row_fast(y, x0, x1, c); return; }
         blend_row(y, x0, x1, c, 1.0f);
@@ -1765,6 +4454,15 @@ struct Canvas {
     // 走 blend() 的话每个像素都要重判边界与裁剪区 —— 一个 24×24 图标 576 次判断，
     // 一块弹窗投影几十万次。这里由调用方保证 [x0,x1) 已经裁到画布与裁剪区内，
     // 循环里只剩混合本身；算式与 blend() 逐项一致，输出逐像素相同。
+    /**
+     * @brief 按 8 位覆盖率掩膜合成一行。
+     * @param y 物理像素行。
+     * @param x0 含起始列。
+     * @param x1 不含结束列；不大于 x0 时不绘制。
+     * @param c 非预乘源色。
+     * @param a 借用的连续掩膜，至少 x1-x0 项；0 全透明，255 全覆盖。
+     * @note 快速路径不检查边界或裁剪，调用方须先将整段限制在画布与当前裁剪内；掩膜起点对应 x0。
+     */
     inline void blend_mask_row8(int y, int x0, int x1, const Color& c, const uint8_t* a) {
         if (x1 <= x0) return;
         uint8_t* p = px + size_t(y) * size_t(stride) + size_t(x0) * 4u;
@@ -1782,6 +4480,15 @@ struct Canvas {
             p[CH_A] = 255;
         }
     }
+    /**
+     * @brief 按 16 位覆盖率掩膜合成一行。
+     * @param y 物理像素行。
+     * @param x0 含起始列。
+     * @param x1 不含结束列；不大于 x0 时不绘制。
+     * @param c 非预乘源色。
+     * @param a 借用的连续掩膜，至少 x1-x0 项；0 全透明，65535 全覆盖。
+     * @note 快速路径不检查边界或裁剪，调用方须先将整段限制在画布与当前裁剪内；掩膜起点对应 x0。
+     */
     inline void blend_mask_row16(int y, int x0, int x1, const Color& c, const uint16_t* a) {
         if (x1 <= x0) return;
         uint8_t* p = px + size_t(y) * size_t(stride) + size_t(x0) * 4u;
@@ -1798,6 +4505,11 @@ struct Canvas {
         }
     }
 
+    /**
+     * @brief 以不透明 RGB 覆盖整个物理画布。
+     * @param c 源色；忽略输入 alpha，目标 alpha 为 255。
+     * @note 忽略当前裁剪；未绑定缓冲或宽高非正时不写入。
+     */
     void clear(const Color& c) {
         if (w <= 0 || h <= 0 || !px) return;
         // 先铺满第 0 行的 w 个像素，其余行整块拷贝 —— 3 MB 的 memcpy 比
@@ -2915,23 +5627,94 @@ inline void blur_backdrop(Canvas& cv, const Rect& p, float rad, float blur) {
 //    几何图形我们自绘（要抗锯齿），但文字必须交给系统 —— 只有系统字体引擎
 //    才能正确覆盖中日韩、阿拉伯文的字形与回退链，且不增加二进制体积。
 // =============================================================================
+/**
+ * @brief 平台文本测量与光栅化的抽象后端。
+ * @note 仅在 AINO_IMPLEMENTATION 单元可见，并以 aino::TextRenderer 导出；所有尺寸、位置和测量结果均为物理像素。后端须保持测量与绘制一致，在所属 UI 线程使用。
+ */
 struct TextRenderer {
+    /**
+     * @brief 允许通过基类指针销毁后端对象。
+     */
     virtual ~TextRenderer() {}
+    /**
+     * @brief 初始化字体与平台资源。
+     * @param dpi_scale 正的逻辑到物理缩放系数。
+     * @param family 比例字体家族名。
+     * @param mono 等宽字体家族名。
+     * @note 由实现决定字体回退；已初始化时通过 reconfigure() 重配。
+     */
     virtual void  init(float dpi_scale, const std::string& family, const std::string& mono) = 0;
+    /**
+     * @brief 测量比例字体文本的水平宽度。
+     * @param utf8 UTF-8 文本。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @return 物理像素宽度。
+     */
     virtual float measure(const std::string& utf8, float pixel_size, int weight) = 0;
+    /**
+     * @brief 取得比例字体行盒顶部到基线的距离。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @return 物理像素 ascent。
+     */
     virtual float ascent(float pixel_size, int weight) = 0;
+    /**
+     * @brief 取得包含字体行距的行高。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @return 物理像素行高。
+     */
     virtual float line_height(float pixel_size, int weight) = 0;
     // x / y_top 已是物理像素；y_top 是行盒顶部；clip 为物理像素裁剪区（w<0 表示不裁）
+    /**
+     * @brief 绘制一行比例字体文本。
+     * @param cv 调用期间借用的目标画布。
+     * @param utf8 UTF-8 文本。
+     * @param x 行盒左边，物理像素。
+     * @param y_top 行盒顶部，物理像素。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @param c 非预乘文字颜色。
+     * @param clip 物理裁剪矩形；w<0 表示不裁剪。
+     */
     virtual void  draw(Canvas& cv, const std::string& utf8, float x, float y_top,
                        float pixel_size, int weight, const Color& c, const Rect& clip) = 0;
     // 等宽变体：代码块靠它按列对齐。后端未实现时退化为比例字体 ——
     // 字形仍然正确，只是列不对齐，比缺字好。
+    /**
+     * @brief 测量等宽字体文本的水平宽度。
+     * @param utf8 UTF-8 文本。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @return 物理像素宽度。
+     * @note 默认退回 measure()，不保证字列等宽；具体后端可覆写。
+     */
     virtual float measure_mono(const std::string& utf8, float pixel_size, int weight) {
         return measure(utf8, pixel_size, weight);
     }
+    /**
+     * @brief 取得等宽字体行盒顶部到基线的距离。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @return 物理像素 ascent。
+     * @note 默认退回 ascent()。
+     */
     virtual float ascent_mono(float pixel_size, int weight) {
         return ascent(pixel_size, weight);
     }
+    /**
+     * @brief 绘制一行等宽字体文本。
+     * @param cv 调用期间借用的目标画布。
+     * @param utf8 UTF-8 文本。
+     * @param x 行盒左边，物理像素。
+     * @param y_top 行盒顶部，物理像素。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @param c 非预乘文字颜色。
+     * @param clip 物理裁剪矩形；w<0 表示不裁剪。
+     * @note 默认退回 draw()；具体后端可覆写以使用等宽字体。
+     */
     virtual void  draw_mono(Canvas& cv, const std::string& utf8, float x, float y_top,
                             float pixel_size, int weight, const Color& c, const Rect& clip) {
         draw(cv, utf8, x, y_top, pixel_size, weight, c, clip);
@@ -2939,6 +5722,19 @@ struct TextRenderer {
     // 旋转文字：(cx, cy) 是**行盒中心**（物理像素），degrees 顺时针为正。
     // 默认实现退化成不旋转的 draw() —— 其它后端没实现旋转时至少不会缺字，
     // 只是位置会落在中心左上角那半边。GDI 后端用 lfEscapement 原生旋转。
+    /**
+     * @brief 围绕行盒中心绘制旋转文本。
+     * @param cv 调用期间借用的目标画布。
+     * @param utf8 UTF-8 文本。
+     * @param cx 行盒中心 x，物理像素。
+     * @param cy 行盒中心 y，物理像素。
+     * @param degrees 顺时针角度，单位度。
+     * @param pixel_size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @param c 非预乘文字颜色。
+     * @param clip 物理裁剪矩形；w<0 表示不裁剪。
+     * @note 默认忽略旋转，以中心计算左上角后调用 draw()；旋转支持由具体后端提供。
+     */
     virtual void  draw_rot(Canvas& cv, const std::string& utf8, float cx, float cy,
                            float pixel_size, int weight, const Color& c, const Rect& clip,
                            float degrees) {
@@ -2947,6 +5743,14 @@ struct TextRenderer {
         const float lh = line_height(pixel_size, weight);
         draw(cv, utf8, cx - w * 0.5f, cy - lh * 0.5f, pixel_size, weight, c, clip);
     }
+    /**
+     * @brief 生成每个码点之后的水平光标位置。
+     * @param utf8 有效 UTF-8 文本。
+     * @param size 正的物理字号。
+     * @param weight 字重，通常 100..900。
+     * @param out 覆盖写入的物理偏移数组；首项为 0，随后每个码点一项。
+     * @note 默认逐个前缀测量，长文本成本较高；返回的是码点位置，不保证每项都是字素边界，也不是完整双向文字命中测试。
+     */
     virtual void caret_positions(const std::string& utf8, float size, int weight, std::vector<float>& out) {
         out.assign(1, 0.0f);
         std::string prefix;
@@ -2957,7 +5761,17 @@ struct TextRenderer {
             out.push_back(measure(prefix, size, weight));
         }
     }
+    /**
+     * @brief 释放后端持有的平台字体与缓存资源。
+     */
     virtual void  release() = 0;
+    /**
+     * @brief 释放后以新配置重新初始化后端。
+     * @param dpi 正的逻辑到物理缩放系数。
+     * @param family 比例字体家族名。
+     * @param mono 等宽字体家族名。
+     * @note 默认依次调用 release() 和 init()；派生类可覆写以复用资源。
+     */
     virtual void reconfigure(float dpi, const std::string& family, const std::string& mono) {
         release(); init(dpi, family, mono);
     }
@@ -3740,13 +6554,70 @@ public:
 namespace aino {
 
 // Canvas / TextRenderer 在 detail 里实现，但它们是可替换的扩展点，所以提上来
+/**
+ * @brief 底层借用画布；定义仅在实现单元可见，尺寸为物理像素。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::Canvas;
+/**
+ * @brief 平台文本后端接口；定义仅在实现单元可见，尺寸为物理像素。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::TextRenderer;
+/**
+ * @brief 解码为码点数组；定义及参数契约见 detail::utf8_codepoints()。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::utf8_codepoints;
+/**
+ * @brief 编码码点片段；定义及范围约束见 detail::utf8_from_codepoints()。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::utf8_from_codepoints;
+/**
+ * @brief 无临时分配的码点计数；输入须为有效 UTF-8。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::utf8_count;
+/**
+ * @brief 将码点位置转换为字节偏移；不合并字素。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::utf8_byte_offset;
+/**
+ * @brief 按库内规则统计字素，不承诺完整 Unicode 分段覆盖。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
+using detail::utf8_grapheme_count;
+/**
+ * @brief 将字素下标转换为字节偏移，越界下标钳制到文本范围。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
+using detail::utf8_grapheme_byte_offset;
+/**
+ * @brief 把码点位置吸附到字素边界，返回码点位置。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
+using detail::utf8_snap_grapheme;
+/**
+ * @brief 取得前一个字素边界，参数及结果均为码点位置。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
+using detail::utf8_previous_grapheme;
+/**
+ * @brief 取得后一个字素边界，参数及结果均为码点位置。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
+using detail::utf8_next_grapheme;
+/**
+ * @brief 有限浮点值的闭区间钳制，调用方保证下限不大于上限。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::clampf;
+/**
+ * @brief 不钳制比例的浮点线性插值，可外推。
+ * @note 此导出仅在 AINO_IMPLEMENTATION 单元可见。
+ */
 using detail::lerpf;
 
 namespace detail {
@@ -4143,6 +7014,30 @@ struct Ui::Impl {
     void* focus = nullptr;        // 当前获得键盘焦点的控件
     uint64_t focus_id = 0;
     uint64_t focus_scope_id = 0;
+    struct FocusTarget {
+        uint64_t id = 0, scope = 0;
+        Rect box;
+        uint64_t z = 0;
+        bool navigation = false;
+    };
+    std::vector<FocusTarget> focus_targets;
+    std::unordered_set<uint64_t> focus_target_ids;
+    bool activation_taken = false;
+    uint64_t navigation_activated = 0;
+    FocusTarget popup_return_focus;
+    FocusTarget frame_start_focus;
+
+    void focus_target(const FocusTarget& target) {
+        if (focus_id == target.id && focus_scope_id == target.scope) return;
+        paste.reset();
+        focus_id = target.id; focus_scope_id = target.scope;
+        focus = reinterpret_cast<void*>(static_cast<uintptr_t>(target.id));
+        focus_by_mouse = false;
+        caret_blink = 0.0f;
+        sel_anchor = -1;
+        ime_comp.clear();
+        if (request_repaint) request_repaint();
+    }
     // 普通控件仅为键盘焦点绘制焦点环；文本编辑控件单独处理焦点外观。
     bool focus_by_mouse = false;
 
@@ -4281,6 +7176,7 @@ struct Ui::Impl {
     //     传入口的 seq+1 就漏挡：侧栏先画 select、紧接着画列表项，那些列表项
     //     的序号更大，会被判成"在弹层上面"，点击直接穿到列表项上。
     void gate_claim(const Rect& r, uint64_t z) {
+        if (!gate_on && !gate_next) popup_return_focus = frame_start_focus;
         if (gate_next_allow_n < GATE_SLOTS) {
             gate_next_allow[gate_next_allow_n] = r;
             gate_next_allow_z[gate_next_allow_n] = z;
@@ -4509,6 +7405,7 @@ struct Ui::Impl {
         each_widget_state([&](auto& table) { table.set_scope(id); });
     }
     void release_widget_state(uint64_t id) {
+        if (popup_return_focus.scope == id) popup_return_focus = {};
         if (paste && paste->scope == id) paste.reset();
         each_widget_state([&](auto& table) { table.release_scope(id); });
         if (active_scope_id == id) { active = 0; active_scope_id = 0; }
@@ -4582,6 +7479,7 @@ void Ui::release_state_scope(uint64_t id) {
 }
 
 void Ui::begin_frame(float w, float h, float dt, float dpi) {
+    impl->frame_start_focus = {impl->focus_id, impl->focus_scope_id};
     impl->frame_open = true;
     impl->timed_repaint = false;
     impl->clear_used = false;
@@ -4606,6 +7504,9 @@ void Ui::begin_frame(float w, float h, float dt, float dpi) {
     impl->gate_next = false;
     impl->gate_next_allow_n = 0;
     impl->seq = 0;          // 本帧的 z 序从头数
+    impl->focus_targets.clear();
+    impl->focus_target_ids.clear();
+    impl->activation_taken = false;
     impl->defer.clear();
     impl->hot = impl->next_hot;
     impl->hot_scope_id = impl->next_hot_scope_id;
@@ -4644,6 +7545,84 @@ void Ui::end_frame() {
         if (call.fn) call.fn();
     }
     impl->defer.clear();
+
+    // deferred 内容提交完成后再按当前浮层过滤，避免打开当帧 Tab 落回背景。
+    auto& targets_now = impl->focus_targets;
+    if (impl->gate_next) {
+        targets_now.erase(std::remove_if(targets_now.begin(), targets_now.end(), [&](const Impl::FocusTarget& target) {
+            uint64_t needed = 0;
+            bool inside = false;
+            for (int i = 0; i < impl->gate_next_allow_n; ++i) {
+                if (!impl->gate_next_allow[i].contains(target.box.cx(), target.box.cy())) continue;
+                inside = true;
+                needed = std::max(needed, impl->gate_next_allow_z[i]);
+            }
+            return !inside || target.z < needed;
+        }), targets_now.end());
+        const auto focused = std::find_if(targets_now.begin(), targets_now.end(), [&](const Impl::FocusTarget& target) {
+            return target.id == impl->focus_id && target.scope == impl->focus_scope_id;
+        });
+        const bool has_deferred_targets = std::any_of(targets_now.begin(), targets_now.end(), [](const Impl::FocusTarget& target) {
+            return target.z >= Impl::Z_FRAME_END;
+        });
+        if (!targets_now.empty() && (focused == targets_now.end()
+            || (!impl->gate_on && has_deferred_targets && focused->z < Impl::Z_FRAME_END))) {
+            const auto front = std::max_element(targets_now.begin(), targets_now.end(), [](const Impl::FocusTarget& a, const Impl::FocusTarget& b) {
+                return (int(a.z >= Impl::Z_FRAME_END) * 2 + int(a.navigation))
+                    < (int(b.z >= Impl::Z_FRAME_END) * 2 + int(b.navigation));
+            });
+            impl->focus_target(*front);
+        }
+    } else if (impl->gate_on) {
+        impl->focus_target(impl->popup_return_focus);
+    }
+    if (!impl->input.ctrl() && !impl->input.alt() && !impl->input.super()
+        && (impl->input.key_hit(KEY_UP) || impl->input.key_hit(KEY_DOWN)
+            || impl->input.key_hit(KEY_HOME) || impl->input.key_hit(KEY_END))) {
+        std::vector<Impl::FocusTarget> navigation;
+        const auto origin = std::find_if(targets_now.begin(), targets_now.end(), [&](const Impl::FocusTarget& target) {
+            return target.navigation && target.id == impl->focus_id && target.scope == impl->focus_scope_id;
+        });
+        if (origin != targets_now.end()) {
+            for (const auto& target : targets_now)
+                if (target.navigation && target.scope == origin->scope && std::fabs(target.box.x - origin->box.x) < 1.0f)
+                    navigation.push_back(target);
+        }
+        const auto current = std::find_if(navigation.begin(), navigation.end(), [&](const Impl::FocusTarget& target) {
+            return target.id == impl->focus_id && target.scope == impl->focus_scope_id;
+        });
+        if (current != navigation.end()) {
+            int next = int(current - navigation.begin());
+            if (impl->input.key_hit(KEY_HOME)) next = 0;
+            else if (impl->input.key_hit(KEY_END)) next = int(navigation.size()) - 1;
+            else next = std::clamp(next + (impl->input.key_hit(KEY_UP) ? -1 : 1), 0, int(navigation.size()) - 1);
+            impl->focus_target(navigation[size_t(next)]);
+            impl->navigation_activated = navigation[size_t(next)].id;
+            if (impl->request_repaint) impl->request_repaint();
+        }
+    }
+    if (impl->input.key_pressed[KEY_TAB] && !impl->input.ctrl() && !impl->input.alt() && !impl->input.super()) {
+        const bool reverse = impl->input.shift_of(KEY_TAB);
+        const auto& targets = impl->focus_targets;
+        if (targets.empty()) {
+            impl->focus = nullptr;
+            impl->focus_id = 0;
+            impl->focus_scope_id = 0;
+            impl->paste.reset();
+        } else {
+            int current = -1;
+            for (int i = 0; i < int(targets.size()); ++i) {
+                if (targets[size_t(i)].id == impl->focus_id && targets[size_t(i)].scope == impl->focus_scope_id) {
+                    current = i;
+                    break;
+                }
+            }
+            const int next = current < 0 ? (reverse ? int(targets.size()) - 1 : 0)
+                : (current + (reverse ? int(targets.size()) - 1 : 1)) % int(targets.size());
+            const auto target = targets[size_t(next)];
+            impl->focus_target(target);
+        }
+    }
 
     // 只处理显式销毁请求，且等延迟回调及其捕获引用全部结束后再删除节点。
     for (uint64_t id : impl->released_state_scopes) impl->release_widget_state(id);
@@ -4814,13 +7793,30 @@ struct Interact {
     bool clicked = false;    // 本帧完成一次点击
 };
 
-inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled) {
+inline void grab_focus(Ui::Impl* im, uint64_t id);
+
+inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled, bool navigation = false) {
     Interact res;
     // 测量模式只记账：不碰 hot/active/gate，也不产生 hover/click。
     // 否则每帧跑一遍测量就会把交互状态搅乱（按钮可能在测量阶段"被点"）。
     if (im->measure_on) { im->measure_add(r); return res; }
     const Input& in = im->input;
     const uint64_t z = ++im->seq;      // 先取序号：它同时是"我在第几层"
+    const Rect focus_box = im->clip_logic_on ? r.intersect(im->clip_logic_cur) : r;
+    if (enabled && !focus_box.empty() && !im->clip_excludes(focus_box.cx(), focus_box.cy())
+        && !im->gate_blocked(z, focus_box.cx(), focus_box.cy())
+        && im->focus_target_ids.insert(id).second) {
+        im->focus_targets.push_back({id, im->state_scope_id, focus_box, z, navigation});
+    }
+    // 键盘按焦点控件的可见区域判定；鼠标可以停在浮层外，激活仍然有效。
+    if (enabled && !focus_box.empty() && !im->gate_blocked(z, focus_box.cx(), focus_box.cy())
+        && im->focus_id == id && im->focus_scope_id == im->state_scope_id
+        && !im->activation_taken && !in.ctrl() && !in.alt() && !in.super()
+        && (in.key_pressed[KEY_ENTER] || in.key_pressed[KEY_SPACE])) {
+        res.clicked = true;
+        im->activation_taken = true;
+        if (im->request_repaint) im->request_repaint();
+    }
     // 浮层打开时，遮罩上的鼠标不属于任何下层控件；被浮层盖住的控件同样不算。
     // 少了这一句，点遮罩 / 点面板都会同时点到它下面的按钮 —— 最典型的穿透。
     if (im->gate_blocked(z, in.mouse.x, in.mouse.y)) {
@@ -4858,6 +7854,7 @@ inline Interact interact(Ui::Impl* im, uint64_t id, const Rect& r, bool enabled)
             im->active = 0;
         }
     }
+    if (res.pressed && enabled) grab_focus(im, id);
     // 按下 / 点击都会改应用状态，而改出来的状态可能影响**这一帧早就画完**的控件：
     // gallery 就是这样 —— 导航行画在前面，点它时把页面切了，于是这一帧是"旧高亮 +
     // 新内容"的拼接。不补排一帧，用户得等下一次鼠标移动才看见高亮跟上，看起来像
@@ -5133,58 +8130,6 @@ void Ui::fill_circle(float cx, float cy, float radius, const Color& c) {
     detail::raster_circle(*impl->canvas, p.x, p.y, impl->xf_len(radius), c);
 }
 
-// 位图绘制：逐像素双线性采样 + 圆角遮罩。
-// 只做"缩小的静态图"，不做旋转/缩放变换（xf_rotated 时不处理，直接按轴对齐画）。
-void Ui::draw_bitmap(const Rect& box, const uint8_t* rgba, int w, int h, float radius) {
-    if (!rgba || w <= 0 || h <= 0 || box.w <= 0.0f || box.h <= 0.0f) return;
-    if (impl->measure_on) { impl->measure_add(box); return; }
-    if (!impl->canvas) return;
-    Canvas& cv = *impl->canvas;
-    Rect p = impl->xf_phys(box);
-    if (p.w <= 0.0f || p.h <= 0.0f) return;
-
-    const int x0 = int(std::floor(p.x));
-    const int y0 = int(std::floor(p.y));
-    const int x1 = int(std::ceil(p.right()));
-    const int y1 = int(std::ceil(p.bottom()));
-    const float fx = float(w) / p.w;
-    const float fy = float(h) / p.h;
-    const float rad = impl->xf_len(std::max(radius, 0.0f));
-
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            float cover = 1.0f;
-            if (rad > 0.0f) {
-                const float cx = float(x) + 0.5f, cy = float(y) + 0.5f;
-                const float dx = std::max(std::max(p.x + rad - cx, cx - (p.x + p.w - rad)), 0.0f);
-                const float dy = std::max(std::max(p.y + rad - cy, cy - (p.y + p.h - rad)), 0.0f);
-                cover = detail::clampf(rad - std::sqrt(dx * dx + dy * dy) + 0.5f, 0.0f, 1.0f);
-                if (cover <= 0.0f) continue;
-            }
-            float sx = (float(x) + 0.5f - p.x) * fx - 0.5f;
-            float sy = (float(y) + 0.5f - p.y) * fy - 0.5f;
-            sx = detail::clampf(sx, 0.0f, float(w - 1));
-            sy = detail::clampf(sy, 0.0f, float(h - 1));
-            const int ix = int(sx), iy = int(sy);
-            const int ix1 = std::min(ix + 1, w - 1), iy1 = std::min(iy + 1, h - 1);
-            const float tx = sx - float(ix), ty = sy - float(iy);
-            const uint8_t* c00 = rgba + (size_t(iy) * size_t(w) + size_t(ix)) * 4u;
-            const uint8_t* c10 = rgba + (size_t(iy) * size_t(w) + size_t(ix1)) * 4u;
-            const uint8_t* c01 = rgba + (size_t(iy1) * size_t(w) + size_t(ix)) * 4u;
-            const uint8_t* c11 = rgba + (size_t(iy1) * size_t(w) + size_t(ix1)) * 4u;
-            auto sample = [&](int ch) {
-                const float a = float(c00[ch]) + (float(c10[ch]) - float(c00[ch])) * tx;
-                const float b = float(c01[ch]) + (float(c11[ch]) - float(c01[ch])) * tx;
-                return a + (b - a) * ty;
-            };
-            const Color col(uint8_t(sample(0) + 0.5f), uint8_t(sample(1) + 0.5f),
-                            uint8_t(sample(2) + 0.5f), uint8_t(sample(3) + 0.5f));
-            cv.blend(x, y, col, cover);
-        }
-    }
-}
-
-
 void Ui::fill_crescent(float cx, float cy, float radius,
                               float cut_cx, float cut_cy, float cut_radius, const Color& c) {
     if (impl->measure_on) {
@@ -5455,10 +8400,6 @@ float Ui::line_height(float font_size) const {
     float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
     if (!impl->text) return fs * 1.42f;
     return impl->text->line_height(impl->px(fs), 400) / impl->scale;
-}
-
-void Ui::set_clipboard(const std::string& text) {
-    if (impl->try_set_clipboard) (void)impl->try_set_clipboard(text);
 }
 
 // -----------------------------------------------------------------------------
@@ -6103,14 +9044,13 @@ inline void paint_focus_ring(Ui& ui, const Rect& r, float radius, const Color& r
 // 不透明 —— 深色主题下直接变成一块纯白实心矩形把文字盖死。必须缩现有 alpha。
 inline Color on_color(const Color& bg);   // 反色文字（定义在后面）
 
-// menu、menubar、context_menu、select、combobox 共用菜单绘制；勾选列在整个菜单内保持一致。
+// menu、menubar、context_menu、select、combobox 共用菜单绘制。所有行预留勾选列，避免文字位置变化。
 inline void paint_menu(Ui& ui, const Rect& list,
                        const std::vector<std::string>& items,
                        const std::vector<Rect>& rects,
                        const std::vector<uint64_t>& ids,
                        const std::vector<uint8_t>& hov,
-                       int selected, bool show_check, float fs,
-                       const std::vector<uint8_t>& enabled = {}) {
+                       int selected, bool show_check, float fs) {
     const Theme& th = ui.theme();
     const float r = 12.0f;
     pop_shadow(ui, list, r, th, 0);          // 菜单 = Quaternary 投影
@@ -6121,16 +9061,16 @@ inline void paint_menu(Ui& ui, const Rect& list,
     // 菜单行使用中性色悬停高亮。
     const Color hover_bg = th.is_dark() ? Color::hex(0x141414) : Color::hex(0xE6E6E6);
     for (size_t i = 0; i < rects.size() && i < items.size(); ++i) {
-        if (items[i].empty()) {
-            ui.fill_rect({rects[i].x + 6, rects[i].cy(), rects[i].w - 12, 1}, th.separator);
-            continue;
-        }
-        const float t_h = animate_value(ui.impl, ids[i] * 83u + 1u, hov[i] ? 1.0f : 0.0f, 20.0f);
+        const bool focused = !ui.impl->focus_by_mouse
+            && ui.impl->focus_id == ids[i];
+        const float t_h = animate_value(ui.impl, ids[i] * 83u + 1u, (hov[i] || focused) ? 1.0f : 0.0f, 20.0f);
         if (t_h > 0.02f) ui.fill_rect_s(rects[i], hover_bg.scaled_alpha(t_h), 8.0f, 0.35f);
-        const Color fg = i < enabled.size() && !enabled[i] ? th.label3 : th.label;
+        const Color fg = th.label;
         const float left = rects[i].x + (show_check ? 24.0f : 10.0f);
         if (show_check && selected == int(i)) {
-            ui.system_icon(SystemIcon::Check, {rects[i].x + 5, rects[i].cy() - 6, 12, 12}, fg);
+            const float ccx = rects[i].x + 11.0f, ccy = rects[i].cy(), sc = 3.1f;
+            ui.draw_line(ccx - sc, ccy, ccx - sc * 0.15f, ccy + sc * 0.8f, fg, 1.6f);
+            ui.draw_line(ccx - sc * 0.15f, ccy + sc * 0.8f, ccx + sc * 1.1f, ccy - sc * 0.85f, fg, 1.6f);
         }
         Style its;
         its.font_size = fs;
@@ -6855,7 +9795,11 @@ bool Ui::nav_item(const std::string& label, bool active, const Rect& box, const 
     uint64_t id = impl->widget_id("navitem", box, detail::hash_string(label.c_str()), st.identity);
     const bool enabled = !st.disabled;
 
-    detail::Interact in = detail::interact(impl, id, box, enabled);
+    detail::Interact in = detail::interact(impl, id, box, enabled, true);
+    if (!impl->measure_on && impl->navigation_activated == id) {
+        in.clicked |= enabled && detail::is_focused(impl, id) && !impl->gate_blocked_here(box);
+        impl->navigation_activated = 0;
+    }
     if (in.hovered) set_cursor(Cursor::Arrow);
     const float t_hover  = detail::animate_value(impl, id * 31u + 1u, (in.hovered && !active) ? 1.0f : 0.0f, 20.0f);
     const float t_active = detail::animate_state(impl, id * 31u + 2u, active ? 1.0f : 0.0f, 24.0f);
@@ -6890,6 +9834,8 @@ bool Ui::nav_item(const std::string& label, bool active, const Rect& box, const 
     ts.valign = VAlign::Middle;
     draw_text(label, Rect(box.x + pad, box.y, std::max(box.w - pad - 8.0f, 1.0f), box.h), fg, ts);
 
+    if (detail::is_focused(impl, id))
+        detail::paint_focus_ring(*this, box, rad, th.focus_ring);
     if (in.pressed) detail::grab_focus(impl, id);
     return in.clicked && enabled;
 }
@@ -6948,7 +9894,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         // 光标定位（单击 / 拖拽 / 双击选词 / 三击全选 / Shift 扩选）
         if (impl->input.pressed[0] && in.hovered) {
             const float lx = impl->input.mouse.x - (box.x + pad);
-            impl->caret = detail::caret_from_x(*this, hit_text, lx, fs, 400);
+            impl->caret = utf8_snap_grapheme(*value, detail::caret_from_x(*this, hit_text, lx, fs, 400));
             const std::vector<uint32_t> cps = utf8_codepoints(*value);
             if (impl->input.click_count >= 3) {
                 impl->sel_anchor = 0;
@@ -6956,8 +9902,8 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             } else if (impl->input.click_count == 2) {
                 int a = 0, b = 0;
                 detail::word_span(cps, impl->caret, &a, &b);
-                impl->sel_anchor = a;
-                impl->caret = b;
+                impl->sel_anchor = utf8_snap_grapheme(*value, a);
+                impl->caret = utf8_snap_grapheme(*value, b, true);
             } else if (!impl->input.shift()) {
                 impl->sel_anchor = -1;
             }
@@ -6966,7 +9912,7 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         if (impl->input.down[0] && in.hovered && impl->active == id) {
             const float lx = impl->input.mouse.x - (box.x + pad);
             const int before = impl->caret;
-            impl->caret = detail::caret_from_x(*this, hit_text, lx, fs, 400);
+            impl->caret = utf8_snap_grapheme(*value, detail::caret_from_x(*this, hit_text, lx, fs, 400));
             if (impl->caret != before && impl->sel_anchor < 0)
                 impl->sel_anchor = int(impl->flags[id * 31u + 7u]);
         }
@@ -7034,9 +9980,10 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
                 }
             } else if (!delete_selection() && impl->caret > 0) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                cps.erase(cps.begin() + (impl->caret - 1));
+                const int from = utf8_previous_grapheme(*value, impl->caret);
+                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
                 *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret -= 1;
+                impl->caret = from;
                 changed = true;
             }
         }
@@ -7044,8 +9991,9 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             edit_kind = detail::EDIT_DELETE;
             if (!delete_selection()) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                if (impl->caret < int(cps.size())) {
-                    cps.erase(cps.begin() + impl->caret);
+                const int to = utf8_next_grapheme(*value, impl->caret);
+                if (impl->caret < int(cps.size()) && to > impl->caret) {
+                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
                     *value = utf8_from_codepoints(cps, 0, cps.size());
                     changed = true;
                 }
@@ -7056,12 +10004,12 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl_of(KEY_LEFT) ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                               : std::max(0, impl->caret - 1));
+                                                               : utf8_previous_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_to : impl->caret;
                 impl->caret = kin.ctrl_of(KEY_LEFT) ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                    : std::max(0, impl->caret - 1);
+                                                    : utf8_previous_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -7069,12 +10017,12 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl_of(KEY_RIGHT) ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                                : std::min(n_cp, impl->caret + 1));
+                                                                : utf8_next_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_from : impl->caret;
                 impl->caret = kin.ctrl_of(KEY_RIGHT) ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                     : std::min(n_cp, impl->caret + 1);
+                                                     : utf8_next_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -7152,6 +10100,10 @@ bool Ui::input(std::string* value, const Rect& box, const Style& st) {
         // 有实际文本改动才进撤销栈（光标移动、选区变化不算）
         if (changed && !undone && *value != before_text)
             detail::edit_snapshot(impl, id, before_text, caret0, anchor0, edit_kind);
+        if (changed || kin.key_hit(KEY_LEFT) || kin.key_hit(KEY_RIGHT)) {
+            impl->caret = utf8_snap_grapheme(*value, impl->caret);
+            if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+        }
     }
 
     // ---------------- 绘制 ----------------
@@ -7650,9 +10602,19 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
     if (in.hovered) set_cursor(Cursor::Arrow);
 
     bool changed = false;
-    if (in.clicked) { open = !open; impl->flags[id] = open ? 1.0f : 0.0f; }
+    bool opened_by_activation = false;
+    if (in.clicked || (!open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
+        open = !open;
+        opened_by_activation = open;
+        impl->flags[id] = open ? 1.0f : 0.0f;
+    }
     // Esc 允许在不改变选中项的情况下关闭列表。
-    if (open && impl->input.key_pressed[KEY_ESC]) { open = false; impl->flags[id] = 0.0f; }
+    if (open && impl->input.key_pressed[KEY_ESC]) {
+        open = false;
+        impl->flags[id] = 0.0f;
+        detail::grab_focus(impl, id);
+        repaint();
+    }
 
     const float t_hover = detail::animate_value(impl, id * 53u + 1u, (in.hovered || open) ? 1.0f : 0.0f, 18.0f);
 
@@ -7676,7 +10638,7 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
 
     // 右侧是**上下两个小三角**（NSPopUpButton 的经典标记）。单个向下箭头是
     // Web 的 <select>；mac 的下拉按钮从上世纪到现在都是"上下"两个箭头。
-    if (st.show_indicator) detail::paint_popup_chevrons(*this, box, pad, th.label2);
+    detail::paint_popup_chevrons(*this, box, pad, th.label2);
 
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
 
@@ -7707,17 +10669,46 @@ bool Ui::select(const std::vector<std::string>& items, int* index, const Rect& b
         }
 
         const Input& kin = impl->input;
+        if (opened_by_activation) {
+            const int initial = detail::clampi(*index, 0, int(items.size()) - 1);
+            detail::grab_focus(impl, ids[size_t(initial)]);
+        }
+        float& keyboard_index = impl->flags[id * 53u + 3u];
+        int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
+        bool item_focused = false;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
+        }
+        const bool trigger_focused = detail::is_focused(impl, id);
+        if (trigger_focused && kin.key_hit(KEY_DOWN) && !opened_by_activation) {
+            hi = detail::clampi(*index, 0, int(items.size()) - 1);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            item_focused = true;
+            repaint();
+        } else if (item_focused && kin.key_hit(KEY_DOWN) && !opened_by_activation) {
+            hi = std::min(hi + 1, int(items.size()) - 1);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        } else if (item_focused && kin.key_hit(KEY_UP)) {
+            hi = std::max(hi - 1, 0);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        }
+        keyboard_index = float(hi);
+        if (item_focused) hov[size_t(hi)] = 1;
         const bool click_outside = (kin.pressed[0] || kin.pressed[1])
                                 && !list.contains(kin.mouse.x, kin.mouse.y)
                                 && !box.contains(kin.mouse.x, kin.mouse.y);
 
         if (clicked_index >= 0) {
             *index = clicked_index;
+            detail::grab_focus(impl, id);
             impl->flags[id] = 0.0f;
             open = false;
             changed = true;
             repaint();
         } else if (click_outside) {
+            detail::grab_focus(impl, id);
             impl->flags[id] = 0.0f;
             open = false;
             repaint();
@@ -8148,7 +11139,7 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (ln > int(lines.size()) - 1) ln = int(lines.size()) - 1;
             const int col = detail::caret_from_x(*this, lines[size_t(ln)],
                                                  impl->input.mouse.x - (box.x + padx), fs, 400);
-            return to_caret(ln, col);
+            return utf8_snap_grapheme(*value, to_caret(ln, col));
         };
         if (impl->input.pressed[0] && in.hovered) {
             impl->caret = caret_at_mouse();
@@ -8159,8 +11150,8 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 const std::vector<uint32_t> cps = utf8_codepoints(*value);
                 int a = 0, b = 0;
                 detail::word_span(cps, impl->caret, &a, &b);
-                impl->sel_anchor = a;
-                impl->caret = b;
+                impl->sel_anchor = utf8_snap_grapheme(*value, a);
+                impl->caret = utf8_snap_grapheme(*value, b, true);
             } else if (!impl->input.shift()) {
                 impl->sel_anchor = -1;
             }
@@ -8240,9 +11231,10 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 delete_span(detail::word_left(utf8_codepoints(*value), impl->caret), impl->caret);
             } else if (!delete_sel() && impl->caret > 0) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                cps.erase(cps.begin() + (impl->caret - 1));
+                const int from = utf8_previous_grapheme(*value, impl->caret);
+                cps.erase(cps.begin() + from, cps.begin() + impl->caret);
                 *value = utf8_from_codepoints(cps, 0, cps.size());
-                impl->caret -= 1;
+                impl->caret = from;
                 changed = true;
             }
         }
@@ -8252,8 +11244,9 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
                 delete_span(impl->caret, detail::word_right(utf8_codepoints(*value), impl->caret));
             } else if (!delete_sel()) {
                 std::vector<uint32_t> cps = utf8_codepoints(*value);
-                if (impl->caret < int(cps.size())) {
-                    cps.erase(cps.begin() + impl->caret);
+                const int to = utf8_next_grapheme(*value, impl->caret);
+                if (impl->caret < int(cps.size()) && to > impl->caret) {
+                    cps.erase(cps.begin() + impl->caret, cps.begin() + to);
                     *value = utf8_from_codepoints(cps, 0, cps.size());
                     changed = true;
                 }
@@ -8269,12 +11262,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_from
                                       : (kin.ctrl() ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                                    : std::max(0, impl->caret - 1));
+                                                    : utf8_previous_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_to : impl->caret;
                 impl->caret = kin.ctrl() ? detail::word_left(utf8_codepoints(*value), impl->caret)
-                                         : std::max(0, impl->caret - 1);
+                                         : utf8_previous_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -8282,12 +11275,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
             if (!kin.shift()) {
                 impl->caret = has_sel ? sel_to
                                       : (kin.ctrl() ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                                    : std::min(n_cp, impl->caret + 1));
+                                                    : utf8_next_grapheme(*value, impl->caret));
                 impl->sel_anchor = -1;
             } else {
                 if (impl->sel_anchor < 0) impl->sel_anchor = has_sel ? sel_from : impl->caret;
                 impl->caret = kin.ctrl() ? detail::word_right(utf8_codepoints(*value), impl->caret)
-                                         : std::min(n_cp, impl->caret + 1);
+                                         : utf8_next_grapheme(*value, impl->caret);
             }
             impl->caret_blink = 0.0f;
         }
@@ -8340,11 +11333,12 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
         }
         if (!undone && kin.ctrl_of('A')) { impl->sel_anchor = 0; impl->caret = n_cp; }
         if (!undone && kin.key_pressed[KEY_ESC]) { detail::drop_focus(impl); focused = false; }
-        // 字符输入（Enter 走上面的 KEY_ENTER，所以这里排除掉 ctrl 组合键）
+        // Tab 用于焦点遍历；字符消息可能晚于按键到达，不能只检查本帧 KEY_TAB。
+        // 剪贴板走独立路径，保留粘贴内容中的 Tab 缩进。
         if (!undone && !kin.ctrl() && impl->text_veto <= 0.0f && !kin.text_input.empty()) {
             edit_kind = detail::EDIT_TYPE;
             std::string ins;
-            for (char ch : kin.text_input) if (ch != '\r') ins.push_back(ch);
+            for (char ch : kin.text_input) if (ch != '\r' && ch != '\t') ins.push_back(ch);
             if (!ins.empty()) insert_text(ins);
         }
 
@@ -8353,6 +11347,11 @@ bool Ui::textarea(std::string* value, const Rect& box, const Style& st) {
 
         // 编辑完重新分行，否则下面的绘制还在用旧的 lines。
         // 行首偏移表也要一起重建 —— 光标定位、选区、视口跟随都读它。
+        if (changed || kin.key_hit(KEY_LEFT) || kin.key_hit(KEY_RIGHT)
+            || kin.key_hit(KEY_UP) || kin.key_hit(KEY_DOWN)) {
+            impl->caret = utf8_snap_grapheme(*value, impl->caret);
+            if (impl->sel_anchor >= 0) impl->sel_anchor = utf8_snap_grapheme(*value, impl->sel_anchor);
+        }
         if (changed) rebuild_lines();
     }
 
@@ -8965,7 +11964,7 @@ void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
 // 关键点：**交互在帧内做，绘制推迟到帧末**。这样既保证了弹层盖住其它组件，
 // 又能让返回值在点击当帧就生效（不用等到下一帧）。
 bool Ui::menu(const std::string& label, const std::vector<std::string>& items,
-                     int* clicked_index, const Rect& box, const Style& st, const MenuOptions& options) {
+                     int* clicked_index, const Rect& box, const Style& st) {
     const Theme& th = impl->theme;
     uint64_t id = impl->widget_id("menu", box, 0, st.identity);
     // 同 select：触发器在 claim 之前就 interact 过了，层级号要取入口处。
@@ -8993,12 +11992,14 @@ bool Ui::menu(const std::string& label, const std::vector<std::string>& items,
     Color fg = sk.fg;
     if (st.disabled) fg.a = uint8_t(float(fg.a) * 0.45f);
     draw_text(label, Rect(box.x + pad, box.y, std::max(box.w - pad * 2.0f - 18.0f, 1.0f), box.h), fg, ts);
-    if (st.show_indicator) system_icon(SystemIcon::ChevronDown,
+    system_icon(SystemIcon::ChevronDown,
                 Rect::centered(box.right() - pad - 5, box.cy(), 12, 12), fg);
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
     if (in.pressed) detail::grab_focus(impl, id);
-    if (in.clicked) {
+    bool opened_by_activation = false;
+    if (in.clicked || (!open && detail::is_focused(impl, id) && impl->input.key_hit(KEY_DOWN))) {
         open = !open;
+        opened_by_activation = open;
         impl->flags[id] = open ? 1.0f : 0.0f;
         repaint();
     }
@@ -9006,66 +12007,79 @@ bool Ui::menu(const std::string& label, const std::vector<std::string>& items,
     int chosen = -1;
     bool closing = false;
     if (open && !items.empty()) {
-        const float item_h = std::max(fs + 10.0f, 24.0f);
+        const float item_h = std::max(box.h, 24.0f);   // kit Menu/Height Medium = 24
         float list_w = box.w;
-        const float label_padding = options.selected >= 0 ? 40.0f : 26.0f;
-        for (const auto& it : items) list_w = std::max(list_w, text_width(it, fs, 500) + label_padding);
-        float list_h = 8;
-        for (const auto& item : items) list_h += item.empty() ? 9.0f : item_h;
+        for (const auto& it : items) list_w = std::max(list_w, text_width(it, fs, 500) + 34.0f);
+        const float list_h = item_h * float(items.size()) + 8.0f;
         float ly = box.bottom() + 4.0f;
         if (ly + list_h > height() - 4.0f) ly = std::max(4.0f, box.y - 4.0f - list_h);
-        const Rect list(detail::clampf(box.x, 4.0f, std::max(4.0f, width() - list_w - 4)), ly, list_w, list_h);
+        const Rect list(box.x, ly, list_w, list_h);
 
-        // 打开时把"触发器 + 下拉列表"登记为可交互区，其余地方全被闸门挡住。
-        // 触发器在普通层；列表帧末才画，层级用帧末基准（否则同帧后面画的控件会穿透）。
         std::vector<Rect>    rects;
         std::vector<uint64_t> ids;
         std::vector<uint8_t> hov;
-        std::vector<uint8_t> enabled_items;
         rects.reserve(items.size());
         ids.reserve(items.size());
         hov.reserve(items.size());
-        float row_y = list.y + 4;
         for (size_t i = 0; i < items.size(); ++i) {
-            const float row_h = items[i].empty() ? 9.0f : item_h;
-            const Rect r(list.x + 4.0f, row_y, list.w - 8.0f, row_h);
-            row_y += row_h;
+            const Rect r(list.x + 4.0f, list.y + 4.0f + item_h * float(i), list.w - 8.0f, item_h);
             rects.push_back(r);
             ids.push_back(impl->widget_id("menu_item", r, id + i, st.identity ? id + i : 0));
             hov.push_back(0);
-            enabled_items.push_back(!items[i].empty() &&
-                std::find(options.disabled.begin(), options.disabled.end(), int(i)) == options.disabled.end());
         }
+        if (opened_by_activation) detail::grab_focus(impl, ids.front());
+
+        float& keyboard_index = impl->flags[id * 73u + 3u];
+        int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
+        const bool trigger_focused = detail::is_focused(impl, id);
+        bool item_focused = false;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
+        }
+        if (!opened_by_activation && (trigger_focused || item_focused) && impl->input.key_hit(KEY_DOWN)) {
+            hi = trigger_focused ? 0 : std::min(hi + 1, int(items.size()) - 1);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        } else if (item_focused && impl->input.key_hit(KEY_UP)) {
+            hi = std::max(hi - 1, 0);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        }
+        keyboard_index = float(hi);
         {
         Impl::SeqFrameEnd guard(impl);   // 项在帧内交互、帧末绘制，序号算帧末层
         for (size_t i = 0; i < items.size(); ++i) {
-            detail::Interact ii = detail::interact(impl, ids[i], rects[i], enabled_items[i] != 0);
+            detail::Interact ii = detail::interact(impl, ids[i], rects[i], true);
             if (ii.hovered) { set_cursor(Cursor::Arrow); hov[i] = 1; }
             if (ii.clicked) chosen = int(i);
         }
         }
+        if (item_focused) hov[size_t(hi)] = 1;
         const bool inside_list = list.contains(impl->input.mouse.x, impl->input.mouse.y);
-        closing = impl->input.key_pressed[KEY_ESC] || ((impl->input.pressed[0] || impl->input.pressed[1]) && !inside_list
-               && !box.contains(impl->input.mouse.x, impl->input.mouse.y));
+        closing = impl->input.key_pressed[KEY_ESC] ||
+                  ((impl->input.pressed[0] || impl->input.pressed[1]) && !inside_list
+                   && !box.contains(impl->input.mouse.x, impl->input.mouse.y));
+
+        // 打开时把"触发器 + 下拉列表"登记为可交互区，其余地方全被闸门挡住。
+        // 触发器在普通层；列表帧末才画，层级用帧末基准（否则同帧后面画的控件会穿透）。
         if (chosen < 0 && !closing) {
             impl->gate_claim(box, z_first);
             impl->gate_claim(list, Impl::Z_FRAME_END);
+            deferred([this, list, rects, ids, hov, items_copy = items, fs]() {
+                detail::paint_menu(*this, list, items_copy, rects, ids, hov, -1, false, fs);
+            });
         }
-
-        std::vector<std::string> items_copy = items;
-        const int selected = options.selected;
-        if (chosen < 0 && !closing) deferred([this, list, rects, ids, hov, items_copy, fs, selected, enabled_items]() mutable {
-            detail::paint_menu(*this, list, items_copy, rects, ids, hov, selected, selected >= 0, fs, enabled_items);
-        });
     }
 
     if (chosen >= 0) {
         if (clicked_index) *clicked_index = chosen;
+        detail::grab_focus(impl, id);
         impl->flags[id] = 0.0f;
         repaint();
         return true;
     }
     if (closing) {
+        if (!items.empty()) detail::grab_focus(impl, id);
         impl->flags[id] = 0.0f;
         repaint();
     }
@@ -9116,8 +12130,10 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
 
     // --- 1) 顶级项交互 ---
     std::vector<uint8_t> hov(labels.size(), 0);
+    std::vector<uint64_t> top_ids(labels.size(), 0);
     for (size_t i = 0; i < labels.size(); ++i) {
         const uint64_t tid = impl->widget_id("menubar_item", trg[i], bar_id + i, st.identity ? bar_id + i : 0);
+        top_ids[i] = tid;
         detail::Interact in = detail::interact(impl, tid, trg[i], enabled);
         if (in.hovered) { set_cursor(Cursor::Arrow); hov[i] = 1; }
         if (in.clicked) {
@@ -9129,18 +12145,43 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
     // --- 2) 划到隔壁自动切（已经有打开的才切，全关时划过去不动） ---
     if (open_idx >= 0) {
         for (size_t i = 0; i < labels.size(); ++i) {
-            if (hov[i] && int(i) != open_idx) {
+            if (hov[i] && int(i) != open_idx
+                && (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0 || impl->input.pressed[0])) {
                 open_idx = int(i);
                 repaint();
                 break;
             }
         }
     }
+    int focused_top = -1;
+    for (size_t i = 0; i < top_ids.size(); ++i)
+        if (detail::is_focused(impl, top_ids[i])) { focused_top = int(i); break; }
+    if (focused_top >= 0 && impl->input.key_hit(KEY_RIGHT) && !labels.empty()) {
+        focused_top = (focused_top + 1) % int(labels.size());
+        detail::grab_focus(impl, top_ids[size_t(focused_top)]);
+        if (open_idx >= 0) open_idx = focused_top;
+        repaint();
+    } else if (focused_top >= 0 && impl->input.key_hit(KEY_LEFT) && !labels.empty()) {
+        focused_top = (focused_top + int(labels.size()) - 1) % int(labels.size());
+        detail::grab_focus(impl, top_ids[size_t(focused_top)]);
+        if (open_idx >= 0) open_idx = focused_top;
+        repaint();
+    }
+    if (focused_top >= 0 && impl->input.key_pressed[KEY_ESC]) {
+        open_idx = -1;
+        repaint();
+    }
+    if (focused_top >= 0 && impl->input.key_hit(KEY_DOWN)
+        && focused_top < int(items.size()) && !items[size_t(focused_top)].empty()) {
+        open_idx = focused_top;
+        repaint();
+    }
     impl->flags[bar_id] = open_idx < 0 ? 0.0f : float(open_idx) + 1.0f;
 
     // --- 顶级项视觉 ---
     for (size_t i = 0; i < labels.size(); ++i) {
-        const bool act = (int(i) == open_idx);
+        const bool focused = detail::is_focused(impl, top_ids[i]);
+        const bool act = (int(i) == open_idx) || focused;
         const float t = detail::animate_value(impl, bar_id * 97u + i, (hov[i] || act) ? 1.0f : 0.0f, 20.0f);
         if (t > 0.02f)
             fill_rect(trg[i], th.fill3.mix(th.label.with_alpha(10), t * 0.3f),
@@ -9153,10 +12194,10 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
         Color fg = sk.fg;
         if (st.disabled) fg.a = uint8_t(float(fg.a) * 0.45f);
         draw_text(labels[i], trg[i], fg, ts);
+        if (focused) detail::paint_focus_ring(*this, trg[i], std::max(0.0f, rad - 4.0f), th.focus_ring);
     }
 
     // --- 3) 整条菜单栏一起 claim：给下一帧的联动放行（见函数头注释） ---
-    if (open_idx >= 0 && enabled) impl->gate_claim(box, z_first);
 
     // --- 下拉 ---
     if (open_idx >= 0 && open_idx < int(labels.size()) && open_idx < int(items.size())
@@ -9170,8 +12211,6 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
         if (lx + list_w > width() - 4.0f) lx = std::max(4.0f, width() - 4.0f - list_w);
         const Rect list(lx, box.bottom() + 3.0f, list_w, list_h);
 
-        impl->gate_claim(list, Impl::Z_FRAME_END);
-        impl->gate_claim(trg[size_t(open_idx)], z_first);
 
         std::vector<Rect>     rects;
         std::vector<uint64_t> ids;
@@ -9185,6 +12224,42 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
             ids.push_back(impl->widget_id("menubar_li", r, bar_id + i, st.identity ? bar_id + i : 0));
             lhov.push_back(0);
         }
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (detail::is_focused(impl, ids[i])) lhov[i] = 1;
+        bool child_focused = false;
+        int hi = detail::clampi(int(impl->flags[bar_id * 97u + 3u] + 0.5f), 0,
+                                std::max(0, int(ids.size()) - 1));
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (detail::is_focused(impl, ids[i])) { hi = int(i); child_focused = true; break; }
+        }
+        if (focused_top == open_idx && impl->input.key_hit(KEY_DOWN)) {
+            hi = 0;
+            detail::grab_focus(impl, ids.front());
+            child_focused = true;
+            repaint();
+        } else if (child_focused && impl->input.key_hit(KEY_DOWN)) {
+            hi = std::min(hi + 1, int(ids.size()) - 1);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        } else if (child_focused && impl->input.key_hit(KEY_UP)) {
+            hi = std::max(hi - 1, 0);
+            detail::grab_focus(impl, ids[size_t(hi)]);
+            repaint();
+        } else if (child_focused && impl->input.key_hit(KEY_RIGHT) && !labels.empty()) {
+            const int next = (open_idx + 1) % int(labels.size());
+            detail::grab_focus(impl, top_ids[size_t(next)]);
+            open_idx = next;
+            repaint();
+        } else if (child_focused && impl->input.key_hit(KEY_LEFT) && !labels.empty()) {
+            const int next = (open_idx + int(labels.size()) - 1) % int(labels.size());
+            detail::grab_focus(impl, top_ids[size_t(next)]);
+            open_idx = next;
+            repaint();
+        }
+        impl->flags[bar_id * 97u + 3u] = float(hi);
+        impl->flags[bar_id] = open_idx < 0 ? 0.0f : float(open_idx) + 1.0f;
+        if (child_focused || (focused_top == open_idx && impl->input.key_hit(KEY_DOWN)))
+            lhov[size_t(hi)] = 1;
         int chosen = -1;
         {
         Impl::SeqFrameEnd guard(impl);  // 项在帧内交互、帧末绘制，序号算帧末层
@@ -9197,19 +12272,27 @@ MenuPick Ui::menubar(const std::vector<std::string>& labels,
         // 点菜单栏自己不算"点外面" —— 那是切换/收起，由上面的逻辑管。
         const bool in_list = list.contains(impl->input.mouse.x, impl->input.mouse.y);
         const bool in_bar  = box.contains(impl->input.mouse.x, impl->input.mouse.y);
-        const bool closing = (impl->input.pressed[0] || impl->input.pressed[1])
-                          && !in_list && !in_bar;
+        const bool closing = (impl->input.key_pressed[KEY_ESC] && child_focused)
+                          || ((impl->input.pressed[0] || impl->input.pressed[1])
+                              && !in_list && !in_bar);
 
-        deferred([this, list, rects, ids, lhov, litems = src, fs]() {
-            detail::paint_menu(*this, list, litems, rects, ids, lhov, -1, false, fs);
-        });
+        if (chosen < 0 && !closing) {
+            impl->gate_claim(box, z_first);
+            impl->gate_claim(list, Impl::Z_FRAME_END);
+            impl->gate_claim(trg[size_t(open_idx)], z_first);
+            deferred([this, list, rects, ids, lhov, litems = src, fs]() {
+                detail::paint_menu(*this, list, litems, rects, ids, lhov, -1, false, fs);
+            });
+        }
 
         if (chosen >= 0) {
             pick.menu = open_idx;
             pick.item = chosen;
+            detail::grab_focus(impl, top_ids[size_t(open_idx)]);
             impl->flags[bar_id] = 0.0f;
             repaint();
         } else if (closing) {
+            detail::grab_focus(impl, top_ids[size_t(open_idx)]);
             impl->flags[bar_id] = 0.0f;
             repaint();
         }
@@ -10164,7 +13247,7 @@ bool Ui::popover(const std::string& label, bool* open, const Rect& box,
     Color fg = sk.fg;
     if (st.disabled) fg.a = uint8_t(float(fg.a) * 0.45f);
     draw_text(label, Rect(box.x + pad, box.y, std::max(box.w - pad * 2.0f - 18.0f, 1.0f), box.h), fg, ts);
-    if (st.show_indicator) system_icon(SystemIcon::ChevronDown,
+    system_icon(SystemIcon::ChevronDown,
                 Rect::centered(box.right() - pad - 5, box.cy(), 12, 12), fg);
     if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring);
 
@@ -10192,7 +13275,12 @@ bool Ui::popover(const std::string& label, bool* open, const Rect& box,
     }
     if (kin.key_pressed[KEY_ESC]) dismiss = true;
 
-    if (dismiss) { *open = false; repaint(); return false; }
+    if (dismiss) {
+        *open = false;
+        detail::grab_focus(impl, id);
+        repaint();
+        return false;
+    }
 
     deferred([this, open, box, z_first, panel, inner, panel_rad, draw]() {
         if (!*open) return;
@@ -10422,6 +13510,8 @@ bool Ui::alert_dialog(const std::string& title, const std::string& body,
     const auto cancel_skin = detail::make_skin(th, cancel_style, Style::Default, cr);
     detail::paint_surface(*this, ok_r, ok_skin, ok_t, ok_in.held ? 1.f : 0.f, false);
     detail::paint_surface(*this, cancel_r, cancel_skin, no_t, no_in.held ? 1.f : 0.f, false);
+    if (detail::is_focused(impl, ok_id)) detail::paint_focus_ring(*this, ok_r, cr, th.focus_ring);
+    if (detail::is_focused(impl, no_id)) detail::paint_focus_ring(*this, cancel_r, cr, th.focus_ring);
 
     Style bs2;
     bs2.font_size = fs;
@@ -10431,10 +13521,10 @@ bool Ui::alert_dialog(const std::string& title, const std::string& body,
     draw_text(cancel, cancel_r, cancel_skin.fg, bs2);
     draw_text(confirm, ok_r, ok_skin.fg, bs2);
 
-    impl->gate_claim(box, z_first);
+    if (!confirmed && !dismiss) impl->gate_claim(box, z_first);
 
-    if (confirmed)        { *open = false; repaint(); }
-    else if (dismiss)     { *open = false; repaint(); }
+    if (confirmed)        { *open = false; detail::drop_focus(impl); repaint(); }
+    else if (dismiss)     { *open = false; detail::drop_focus(impl); repaint(); }
     return confirmed;
 }
 
@@ -10481,8 +13571,8 @@ bool Ui::drawer(const std::string& title, bool* open, const Rect& box,
                        std::max(box.h - head_h - pad * 0.5f - pad, 1.0f));
     if (draw) { push_clip(content); draw(content); pop_clip(); }
 
-    impl->gate_claim(box, z_first);
-    if (dismiss) { *open = false; repaint(); }
+    if (*open && !dismiss) impl->gate_claim(box, z_first);
+    if (dismiss) { *open = false; detail::drop_focus(impl); repaint(); }
     return true;
 }
 
@@ -10500,8 +13590,24 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
     const float fs  = st.font_size > 0.0f ? st.font_size : th.font_size;
     const float item_h = std::max(fs + 10.0f, 24.0f);   // kit Menu/Height Medium = 24
     const Input& kin = impl->input;
+    detail::interact(impl, id, area, !st.disabled);
+    if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, area, 6.0f, th.focus_ring);
 
     bool open = impl->flags[id] > 0.5f;
+    bool opened_now = false;
+    const auto focused_control = std::find_if(impl->focus_targets.begin(), impl->focus_targets.end(), [&](const Impl::FocusTarget& target) {
+        return target.id == impl->focus_id && target.scope == impl->focus_scope_id
+            && area.contains(target.box.cx(), target.box.cy());
+    });
+    if (!impl->measure_on && !st.disabled && !open && kin.key_pressed[KEY_F10]
+        && kin.shift_of(KEY_F10) && focused_control != impl->focus_targets.end()
+        && !impl->gate_blocked_here(area)) {
+        impl->flags[id * 127u + 1u] = focused_control->box.x;
+        impl->flags[id * 127u + 2u] = focused_control->box.bottom();
+        impl->flags[id] = 1.0f;
+        open = opened_now = true;
+        repaint();
+    }
 
     // 右键：必须真的落在 area 里，而且没被浮层压住
     if (!open && kin.pressed[1] && area.contains(kin.mouse.x, kin.mouse.y)
@@ -10510,6 +13616,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
         impl->flags[id * 127u + 2u] = kin.mouse.y;
         impl->flags[id] = 1.0f;
         open = true;
+        opened_now = true;
         repaint();
     }
     if (!open) return false;
@@ -10535,6 +13642,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
         ids.push_back(impl->widget_id("ctx_item", r, id + uint64_t(i), st.identity ? id + uint64_t(i) : 0));
         hov.push_back(0);
     }
+    if (opened_now) detail::grab_focus(impl, ids.front());
 
     int chosen = -1;
     {
@@ -10545,6 +13653,24 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
         if (ii.clicked) chosen = int(i);
     }
     }
+
+    float& keyboard_index = impl->flags[id * 127u + 3u];
+    int hi = detail::clampi(int(keyboard_index + 0.5f), 0, int(items.size()) - 1);
+    bool item_focused = false;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (detail::is_focused(impl, ids[i])) { hi = int(i); item_focused = true; break; }
+    }
+    if (item_focused && kin.key_hit(KEY_DOWN)) {
+        hi = std::min(hi + 1, int(items.size()) - 1);
+        detail::grab_focus(impl, ids[size_t(hi)]);
+        repaint();
+    } else if (item_focused && kin.key_hit(KEY_UP)) {
+        hi = std::max(hi - 1, 0);
+        detail::grab_focus(impl, ids[size_t(hi)]);
+        repaint();
+    }
+    keyboard_index = float(hi);
+    if (item_focused) hov[size_t(hi)] = 1;
 
     bool close = false;
     if (chosen >= 0) close = true;
@@ -10559,6 +13685,7 @@ bool Ui::context_menu(const Rect& area, const std::vector<std::string>& items,
     }
 
     if (close) {
+        detail::drop_focus(impl);
         impl->flags[id] = 0.0f;
         repaint();
     }
@@ -10583,6 +13710,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     if (!index || items.empty() || box.w <= 0.0f) return false;
     const Theme& th = impl->theme;
     const uint64_t id = impl->widget_id("combobox", box, 0, st.identity);
+    const uint64_t search_id = impl->widget_id("combobox_search", box, id, st.identity);
     const uint64_t z_first = impl->seq + 1;
     const float rad = st.radius >= 0.0f ? st.radius : th.radius;
     const float fs  = st.font_size > 0.0f ? st.font_size : th.font_size;
@@ -10596,7 +13724,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     detail::Interact in = detail::interact(impl, id, box, !st.disabled);
     if (in.hovered) set_cursor(Cursor::Arrow);
     if (in.pressed) detail::grab_focus(impl, id);
-    bool focused = detail::is_focused(impl, id);
+    bool focused = detail::is_focused(impl, id) || detail::is_focused(impl, search_id);
     if (focused && impl->gate_blocked_here(box)) { detail::drop_focus(impl); focused = false; }
 
     if (in.clicked) {
@@ -10605,6 +13733,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         if (open) {
             query.clear();
             impl->flags[id * 131u + 1u] = float(std::max(*index, 0));
+            detail::grab_focus(impl, search_id);
+            impl->caret = 0;
         }
         repaint();
     }
@@ -10633,22 +13763,40 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
               Rect(box.x + pad, box.y, std::max(box.w - pad * 2.0f - 18.0f, 1.0f), box.h), fg, ts);
     detail::paint_popup_chevrons(*this, box, pad, th.label2);
     // 焦点走 3px 光环（同 input），不要"把边框染粗"—— 那是 Web 的 :focus 写法
-    if (focused) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
+    if (detail::is_focused(impl, id)) detail::paint_focus_ring(*this, box, rad, th.focus_ring, true);
 
     if (!open) return false;
 
     // ---- 键盘：搜索词 / 上下移动 / 回车 / Esc ----
     if (focused) {
         const Input& kin = impl->input;
-        if (!kin.text_input.empty()) { query += kin.text_input; repaint(); }
-        if (kin.key_hit(KEY_BACKSPACE) && !query.empty()) {
-            // 删最后一个 UTF-8 码点（不能直接 pop_back：一个汉字三字节）
-            size_t n = query.size();
-            while (n > 0 && (uint8_t(query[n - 1]) & 0xC0) == 0x80) --n;
-            if (n > 0) --n;
-            query.erase(n);
+        impl->caret = detail::clampi(impl->caret, 0, utf8_grapheme_count(query));
+        if (!kin.text_input.empty()) {
+            const size_t offset = utf8_grapheme_byte_offset(query, impl->caret);
+            query.insert(offset, kin.text_input);
+            const int inserted_cp = utf8_count(query.substr(0, offset + kin.text_input.size()));
+            impl->caret = detail::GraphemeMap(query).unit_from_codepoint(inserted_cp, true);
+            impl->caret_blink = 0;
             repaint();
         }
+        if (kin.key_hit(KEY_BACKSPACE) && impl->caret > 0) {
+            const size_t first = utf8_grapheme_byte_offset(query, impl->caret - 1);
+            const size_t last = utf8_grapheme_byte_offset(query, impl->caret);
+            query.erase(first, last - first);
+            --impl->caret;
+            impl->caret_blink = 0;
+            repaint();
+        } else if (kin.key_hit(KEY_DELETE) && impl->caret < utf8_grapheme_count(query)) {
+            const size_t first = utf8_grapheme_byte_offset(query, impl->caret);
+            const size_t last = utf8_grapheme_byte_offset(query, impl->caret + 1);
+            query.erase(first, last - first);
+            impl->caret_blink = 0;
+            repaint();
+        }
+        if (kin.key_hit(KEY_LEFT)) impl->caret = std::max(0, impl->caret - 1);
+        if (kin.key_hit(KEY_RIGHT)) impl->caret = std::min(utf8_grapheme_count(query), impl->caret + 1);
+        if (kin.key_hit(KEY_HOME)) impl->caret = 0;
+        if (kin.key_hit(KEY_END)) impl->caret = utf8_grapheme_count(query);
     }
 
     // ---- 过滤 ----
@@ -10669,7 +13817,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         const Input& kin = impl->input;
         if (kin.key_hit(KEY_DOWN) && hi + 1 < int(vis.size())) { ++hi; repaint(); }
         if (kin.key_hit(KEY_UP) && hi > 0) { --hi; repaint(); }
-        if (kin.key_pressed[KEY_ENTER] && !vis.empty()) {
+        if (kin.key_pressed[KEY_ENTER] && !in.clicked && !vis.empty()) {
             *index = vis[size_t(hi)];
             picked = true;
             close = true;
@@ -10693,11 +13841,21 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
     int chosen_now = -1;
     {
     Impl::SeqFrameEnd guard(impl);
+    const detail::Interact search_hit = detail::interact(impl, search_id, sr, true);
+    if (search_hit.pressed) {
+        detail::grab_focus(impl, search_id);
+        impl->caret = utf8_snap_grapheme(query, detail::caret_from_x(*this, query,
+            impl->input.mouse.x - (sr.x + 20.0f), fs, 400));
+        impl->caret_blink = 0;
+    }
     for (int r = 0; r < rows; ++r) {
         const Rect rr(list.x + 4.0f, sr.bottom() + 4.0f + item_h * float(r), list.w - 8.0f, item_h);
         const uint64_t iid = impl->widget_id("cb_item", rr, id + uint64_t(vis[size_t(r)]), st.identity ? id + uint64_t(vis[size_t(r)]) : 0);
         detail::Interact ii = detail::interact(impl, iid, rr, true);
-        if (ii.hovered) { set_cursor(Cursor::Arrow); hi = r; }
+        if (ii.hovered) {
+            set_cursor(Cursor::Arrow);
+            if (impl->input.mouse_delta.x != 0 || impl->input.mouse_delta.y != 0 || impl->input.pressed[0]) hi = r;
+        }
         if (ii.clicked) chosen_now = vis[size_t(r)];
     }
     }
@@ -10711,7 +13869,8 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
 
     // 帧末回调按值持有快照，调用方和控件状态可在返回后继续变化。
     deferred([this, list, sr, rad, item_h, fs, th_c = th, items_c = items, vis_c = vis,
-              query_c = query, hi_c = hi, sel_c = *index, rows]() {
+              query_c = query, hi_c = hi, sel_c = *index, rows, search_focused = detail::is_focused(impl, search_id),
+              caret = impl->caret, caret_visible = std::fmod(impl->caret_blink, 1.06f) < 0.62f]() {
         // 容器和 menu 是同一套：r10、Quaternary 投影、1px 分隔线
         const float lrad = 10.0f;
         detail::pop_shadow(*this, list, lrad, th_c, 0);
@@ -10732,6 +13891,15 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
         ss.valign = VAlign::Middle;
         draw_text(query_c.empty() ? std::string("搜索") : query_c, sr.inset(20.0f, 0.0f),
                   query_c.empty() ? th_c.label3 : th_c.label, ss);
+        if (search_focused) {
+            stroke_rect(sr, th_c.focus_ring, search_r, 1.0f);
+            if (caret_visible) {
+                const std::string prefix = query_c.substr(0, utf8_grapheme_byte_offset(query_c, caret));
+                const float caret_x = sr.x + 20.0f + text_width(prefix, fs, 400);
+                const float caret_h = std::max(line_height(fs), fs * 1.2f);
+                fill_rect({caret_x, sr.cy() - caret_h * .5f, 1.0f, caret_h}, th_c.tint, 0.0f);
+            }
+        }
 
         for (int r = 0; r < rows; ++r) {
             const int ii = vis_c[size_t(r)];
@@ -10767,6 +13935,7 @@ bool Ui::combobox(const std::vector<std::string>& items, int* index,
 
     if (chosen_now >= 0) { *index = chosen_now; picked = true; close = true; }
     if (close) {
+        if (detail::is_focused(impl, search_id)) detail::drop_focus(impl);
         impl->flags[id] = 0.0f;
         query.clear();
         repaint();
@@ -12093,7 +15262,6 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_CLOSE:
         // WM_QUIT 属于整个线程；关闭本窗口不能结束同线程的其它窗口。
-        if (s->owner->cfg.close_requested && !s->owner->cfg.close_requested()) return 0;
         s->owner->running = false;
         return 0;
 
@@ -12470,16 +15638,6 @@ void Window::set_title(const std::string& title) {
     if (!o) return;
     detail::Win32State* s = reinterpret_cast<detail::Win32State*>(o->native);
     if (s && s->hwnd) SetWindowTextW(s->hwnd, detail::to_wide(title).c_str());
-}
-void Window::activate() {
-    if (!impl) return;
-    auto* s = reinterpret_cast<detail::Win32State*>(impl->native);
-    if (!s || !s->hwnd) return;
-    ShowWindow(s->hwnd, IsIconic(s->hwnd) ? SW_RESTORE : SW_SHOW);
-    if (!SetForegroundWindow(s->hwnd)) {
-        FLASHWINFO flash{sizeof(FLASHWINFO), s->hwnd, FLASHW_TRAY, 3, 0};
-        FlashWindowEx(&flash);
-    }
 }
 
 void Window::set_size(int w, int h) {
@@ -14149,11 +17307,7 @@ inline bool x11_handle(X11State* s, XEvent& e) {
             x11_refresh_scale(s);
             break;
         }
-        if (Atom(e.xclient.data.l[0]) == s->wm_delete) {
-            if (o->cfg.close_requested && !o->cfg.close_requested()) return true;
-            o->running = false; return false;
-        }
-        o->need_frame = true; // wake() 只投消息，绘制标志由 UI 线程更新。
+        if (Atom(e.xclient.data.l[0]) == s->wm_delete) { o->running = false; return false; }
         break;
     case PropertyNotify:
         if ((e.xproperty.window == DefaultRootWindow(s->dpy) && e.xproperty.atom == s->resource_manager) ||
@@ -14445,20 +17599,6 @@ void Window::set_title(const std::string& title) {
 void Window::set_size(int w, int h) {
     detail::X11State* s = reinterpret_cast<detail::X11State*>(impl->native);
     if (s && s->dpy && s->win) XResizeWindow(s->dpy, s->win, unsigned(std::max(1, int(w * impl->scale + .5f))), unsigned(std::max(1, int(h * impl->scale + .5f))));
-}
-
-void Window::activate() {
-    if (!impl) return;
-    auto* s = reinterpret_cast<detail::X11State*>(impl->native);
-    if (!s || !s->dpy || !s->win) return;
-    XMapRaised(s->dpy, s->win);
-    XEvent event{};
-    event.xclient.type = ClientMessage; event.xclient.window = s->win;
-    event.xclient.message_type = XInternAtom(s->dpy, "_NET_ACTIVE_WINDOW", False);
-    event.xclient.format = 32; event.xclient.data.l[0] = 1; event.xclient.data.l[1] = CurrentTime;
-    XSendEvent(s->dpy, DefaultRootWindow(s->dpy), False,
-               SubstructureRedirectMask | SubstructureNotifyMask, &event);
-    XFlush(s->dpy);
 }
 
 bool Window::try_set_clipboard(const std::string& text) {
@@ -16517,11 +19657,7 @@ inline void wayland_create(Window* self, const WindowConfig& cfg) {
             if (states) for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i)
                 if (static_cast<uint32_t*>(states->data)[i] == 1) s->maximized = true;
         },
-        [](void* data, wl::Proxy*) {
-            auto* s = static_cast<WaylandState*>(data);
-            if (s->owner->cfg.close_requested && !s->owner->cfg.close_requested()) return;
-            s->owner->running = false;
-        }
+        [](void* data, wl::Proxy*) { static_cast<WaylandState*>(data)->owner->running = false; }
     };
     wl::listen(s->toplevel, toplevel, s);
     wl::request(s->toplevel, 2, cfg.title.c_str());
