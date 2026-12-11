@@ -121,7 +121,9 @@ def build(output, jobs):
         buffer = ctypes.create_unicode_buffer(32768)
         if ctypes.windll.kernel32.GetShortPathNameW(shell_path, buffer, len(buffer)):
             shell_path = buffer.value
-        make_args += ["SHELL=" + shell_path.replace("\\", "/")]
+        # Native make can pass FFmpeg's indented @printf recipe prefixes to Bash
+        # literally. Verbose recipes omit those prefixes and keep command failures clear.
+        make_args += ["SHELL=" + shell_path.replace("\\", "/"), "V=1"]
     subprocess.run(make_args, cwd=directory, check=True, env=environment)
     built = directory / helper
     build_info = subprocess.check_output([str(built), "-version"], text=True, encoding="utf-8", errors="replace")

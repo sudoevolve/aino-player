@@ -5,6 +5,8 @@
 
 先编译精简解码器，再构建播放器。解码器源码固定为 FFmpeg 8.1.3，从官网获取并校验 SHA-256；构建时需要 Python 3.10.12+、GCC、GNU make 和 Bash。Windows 可用 MSYS2 UCRT64，或 MinGW-w64 + Git Bash。只在构建时下载源码，播放器运行时不会下载解码组件。
 
+VS Code CMake Tools 的“配置”不会自动构建解码器；首次使用前须先运行下面的解码器脚本。Windows 使用 MSYS2 时，先安装 UCRT64 GCC 和 GNU make，再在执行脚本的 PowerShell 中设置 `$env:Path = "C:\msys64\ucrt64\bin;C:\msys64\usr\bin;$env:Path"`。系统中普通的 `ffmpeg.exe` 不会被自动嵌入，已有兼容产物可用 `-DAINO_FFMPEG_EXECUTABLE=完整路径` 指定。只需编译界面时可用 `-DAINO_BUNDLE_FFMPEG=OFF -DAINO_BUILD_TESTS=OFF`，但 AAC/M4A 等格式届时需要外部解码器。
+
 ```bash
 # 首次构建解码器；生成 build/codec/ffmpeg.exe（Windows）或 ffmpeg（Linux）
 python tools/build_ffmpeg.py
@@ -48,7 +50,7 @@ python tools/build_installer.py --exe build/Release/aino_player.exe --output bui
 
 `AINO_PLAYER_PCH=ON` 默认缓存 aino 公共声明，可用 `-DAINO_PLAYER_PCH=OFF` 禁用；业务单元跳过该 PCH。aino 0.5.4 的公共实现不再全部为 inline，因此 PCH 不定义 `AINO_IMPLEMENTATION`，由 `main.cpp` 提供唯一实现，避免 PCH 对象与主程序重复定义。实现部分仍需随主单元编译，不能沿用旧版 PCH 的性能预期。
 
-内置 UI 库同步上游标签 `v0.5.5`（提交 `b627223945cbc4c118c9c8945b274e9290b4ae61`），三方差异中保留播放器扩展：封面位图、系统字体、菜单选中／禁用及箭头控制、完整提示、主题色选择、窗口激活和关闭回调。剪贴板写入迁移到新版可检查接口；Windows 原生 IME、候选定位和文字提交保留用户确认版本，未确认的定时器实验未进入发布候选。合并或模拟输入都不能代替实机确认。
+内置 UI 库使用 aino `0.5.6`，播放器扩展包括 RGBA 封面绘制、剪贴板写入、菜单选中／禁用及箭头控制、窗口激活和关闭回调。菜单保留新版滚动与键盘导航，并跳过禁用项及分隔线。兼容接口适配不修改导入版本的输入法实现；Windows 原生 IME、候选定位和文字提交仍需实机确认，编译或模拟输入不能代替确认。
 
 Windows 消息泵另有播放器修补：`Window::poll` 在原生消息派发后再次消费 wake 请求，保证托盘／媒体回调提交的业务事件在本轮可触发帧回调，不修改输入法分支。
 
