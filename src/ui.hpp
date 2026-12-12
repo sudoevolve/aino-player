@@ -3379,7 +3379,9 @@ static void compose(aino::Ui& ui, Ctx& c) {
         // ↑↓ 在列表获得键盘焦点时留给列表选择，避免和翻歌冲突。
         const auto& keys = ui.input();
         if (!ui.focused_id()) {
-            const bool list_owns_vertical = focused_selection && !focused_selection->ids.empty();
+            // 列表只要仍持有键盘焦点（即使 Ctrl+A 后清空了 ids），方向键都归列表；
+            // 不能再同时调音量。
+            const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
             bool handled = false;
             if (keys.key_pressed[KEY_SPACE] && !keys.ctrl_of(KEY_SPACE) && !keys.shift_of(KEY_SPACE) && !keys.alt_of(KEY_SPACE) && !keys.super()) {
                 toggle_pause(); handled = true;
