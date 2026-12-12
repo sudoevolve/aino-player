@@ -3375,36 +3375,6 @@ static void compose(aino::Ui& ui, Ctx& c) {
             if (c.model.ui.queue_open || c.model.ui.lyrics_open) c.model.ui.queue_open = c.model.ui.lyrics_open = false;
             else if (c.model.ui.tab == 3 && c.model.playlist.open) playlist_close();
         }
-        // 应用内播放快捷键：只在没有输入框/按钮焦点、没有浮层时生效。
-        // ↑↓ 在列表获得键盘焦点时留给列表选择，避免和翻歌冲突。
-        const auto& keys = ui.input();
-        if (!ui.focused_id()) {
-            // 按事件发生时的修饰位判断，避免 Ctrl 松开与方向键落在同一批消息时误触。
-            const auto plain = [&](int key) {
-                return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
-            };
-            // 列表只要仍持有键盘焦点（即使 Ctrl+A 后清空了 ids），方向键都归列表；
-            // 不能再同时调音量。
-            const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
-            bool handled = false;
-            if (keys.key_pressed[KEY_SPACE] && plain(KEY_SPACE)) {
-                toggle_pause(); handled = true;
-            }
-            if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain(KEY_UP)) {
-                set_volume(c.model.ui.volume + 5.0f); handled = true;
-            }
-            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain(KEY_DOWN)) {
-                set_volume(c.model.ui.volume - 5.0f); handled = true;
-            }
-            const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
-            if (can_seek && keys.key_hit(KEY_LEFT) && plain(KEY_LEFT)) {
-                seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
-            }
-            if (can_seek && keys.key_hit(KEY_RIGHT) && plain(KEY_RIGHT)) {
-                seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
-            }
-            if (handled) ui.request_animation_frame();
-        }
     }
     if (!modal && !c.model.ui.quick_open && ui.pointer_available() && !song_menu.active && ui.input().ctrl_of('O')) choose_local_audio();
     if (!c.model.ui.lyrics_open && g_lyr_layout.owner) { g_lyr_layout = {}; g_lyr_scroll = 0; g_lyr_cur = -1; }
@@ -3439,6 +3409,33 @@ static void compose(aino::Ui& ui, Ctx& c) {
     else if (error_details.open) error_details_dialog(c);
     else if (c.model.ui.notifications_open) notifications_dialog(c);
     else clear_data_dialog(c);
+    // 播放快捷键放在控件处理之后：点击搜索框与空格同帧到达时，搜索框已拿到焦点，
+    // 这里的 focused_id() 会阻止空格同时切换播放。
+    if (!modal && !c.model.ui.quick_open && !song_menu.active && !ui.focused_id()) {
+        const auto& keys = ui.input();
+        const auto plain = [&](int key) {
+            return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
+        };
+        const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
+        bool handled = false;
+        if (keys.key_pressed[KEY_SPACE] && plain(KEY_SPACE)) {
+            toggle_pause(); handled = true;
+        }
+        if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain(KEY_UP)) {
+            set_volume(c.model.ui.volume + 5.0f); handled = true;
+        }
+        if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain(KEY_DOWN)) {
+            set_volume(c.model.ui.volume - 5.0f); handled = true;
+        }
+        const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
+        if (can_seek && keys.key_hit(KEY_LEFT) && plain(KEY_LEFT)) {
+            seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
+        }
+        if (can_seek && keys.key_hit(KEY_RIGHT) && plain(KEY_RIGHT)) {
+            seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
+        }
+        if (handled) ui.request_animation_frame();
+    }
     if (!c.model.ui.queue_open) { queue_viewport.visible = false; queue_drag = {}; }
 }
 

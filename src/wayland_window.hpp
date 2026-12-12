@@ -10,7 +10,8 @@ inline bool recreate_wayland_role(aino::detail::WaylandState *state) {
     wl::destroy(state->toplevel);
     wl::destroy(state->xdg_surface);
     state->configured = false;
-    state->title_height = 0;
+    // 默认保留 32px 客户端标题栏；没有 decoration 协议时清成 0 会让标题栏和拖动区消失。
+    state->title_height = 32;
     state->xdg_surface = wl::create(state->shell, 2, wl::xdg_surface, state->surface);
     if (!state->xdg_surface) return false;
     static const struct { void (*configure)(void*, wl::Proxy*, uint32_t); } configure{
