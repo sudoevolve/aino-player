@@ -6,7 +6,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y build-essential python3 libx11-dev libdbus-1-dev pkg-config libgdk-pixbuf-2.0-0 librsvg2-common adwaita-icon-theme libcurl4-openssl-dev libfreetype6 libfontconfig1 fonts-noto-cjk libasound2t64 xvfb
+      - run: sudo apt-get update && sudo apt-get install -y build-essential python3 libx11-dev libwayland-dev wayland-protocols libdbus-1-dev pkg-config libgdk-pixbuf-2.0-0 librsvg2-common adwaita-icon-theme libcurl4-openssl-dev libfreetype6 libfontconfig1 fonts-noto-cjk libasound2t64 xvfb weston dbus-x11
       - run: python3 tools/build_ffmpeg.py --jobs 2
       # 临时 CI 虚拟机允许 Chrome 创建沙箱 userns；浏览器沙箱仍保持启用。
       - run: if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
@@ -14,7 +14,7 @@ jobs:
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Report Linux DPI and resident memory
-        run: xvfb-run -a build/aino_player --diagnostics
+        run: python3 tools/run_wayland.py build/aino_player --diagnostics
   windows:
     runs-on: windows-2025
     steps:

@@ -11,6 +11,34 @@ static void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+static music::Track search_fixture(const char* title, const char* id) {
+    music::Track track;
+    track.title = title; track.artist = "Search Artist"; track.duration_ms = 180000;
+    music::Variant variant;
+    variant.source = music::Source::Netease; variant.id = id;
+    variant.title = title; variant.artist = track.artist; variant.duration_ms = track.duration_ms;
+    track.variants.push_back(std::move(variant));
+    return track;
+}
+
+static void search_page_merge_checks() {
+    const auto alpha = search_fixture("alpha", "alpha");
+    const auto beta = search_fixture("beta", "beta");
+    const auto gamma = search_fixture("gamma", "gamma");
+    const auto merged = player::merge_search_page({alpha, beta}, {gamma}, true, "alpha");
+    check(merged.size() == 3 && merged[0].title == "alpha" && merged[1].title == "beta" && merged[2].title == "gamma",
+        "loading more keeps existing search rows in place and appends the new page");
+
+    auto duplicate = search_fixture("alpha", "alpha-other-source");
+    duplicate.variants.front().source = music::Source::QQ;
+    const auto deduped = player::merge_search_page({alpha, beta}, {duplicate, gamma}, true, "alpha");
+    check(deduped.size() == 3 && deduped[0].title == "alpha" && deduped[0].variants.size() == 2 && deduped[2].title == "gamma",
+        "loading more merges duplicate recordings without moving existing rows");
+
+    const auto fresh = player::merge_search_page({}, {beta, alpha, gamma}, false, "alpha");
+    check(fresh.size() == 3 && fresh.front().title == "alpha", "a new search still ranks the whole result set by relevance");
+}
+
 static void radio_recommendation_checks() {
     music::Track seed;
     seed.title = "Seed song"; seed.artist = "Seed artist"; seed.duration_ms = 180000;
@@ -178,6 +206,7 @@ static void playlist_completion_checks() {
 
 int main(int argc, char** argv) {
     try {
+        search_page_merge_checks();
         radio_recommendation_checks();
         lyric_checks();
         playlist_completion_checks();

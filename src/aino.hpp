@@ -3570,6 +3570,14 @@ public:
      */
     float dpi_scale() const;
     /**
+     * @brief 设置全局文字倍率（只影响文本度量与绘制，不改变控件布局坐标）。
+     * @param scale 钳制到 0.75..1.6；默认 1.0。
+     * @note 用于应用内的“界面字号”设置；改动后应重绘一帧。
+     */
+    void set_text_scale(float scale);
+    /** @brief 读取当前全局文字倍率。 */
+    float text_scale() const;
+    /**
      * @brief 查询窗口是否已停止运行。
      * @return 收到关闭请求或窗口循环结束时为 true。
      */
@@ -3643,6 +3651,15 @@ public:
      * @note 由此线程正在运行的 run() 派发；被引用的状态须保持至注销回调或窗口销毁，销毁须在所属 UI 线程。
      */
     void set_frame_callback(std::function<void(Ui&)> frame);
+
+    /**
+     * @brief 注册不依赖绘制的后台业务节拍。
+     * @param tick 回调返回下次调用的毫秒间隔，0 表示停用；空回调等价于停用。
+     * @note 仅在 run() 中调用，且只在最近一帧超过一个间隔（当前约 200ms）后触发，
+     *       避免和 frame 回调里的逐帧业务更新重复。窗口被遮挡、最小化或平台暂不
+     *       允许提交 frame callback 时仍会按间隔执行，用于播放推进和自动切歌。
+     */
+    void set_tick_callback(std::function<int()> tick);
 
     // 单步：给需要自己控制循环的人用
     /**
@@ -6657,6 +6674,9 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
     std::shared_ptr<IDWriteFactory> factory_;
     std::shared_ptr<IDWriteGdiInterop> interop_;
     std::shared_ptr<IDWriteRenderingParams> params_;
+    // 不透明文字用系统 ClearType，半透明文字用灰度对称 AA，避免彩色边缘。
+    std::shared_ptr<IDWriteRenderingParams> params_cleartype_;
+    std::shared_ptr<IDWriteRenderingParams> params_gray_;
     std::shared_ptr<IDWriteFontFallback> fallback_;
     std::shared_ptr<IDWriteBitmapRenderTarget> target_;
     std::shared_ptr<IDWriteFontCollection> collection_;
@@ -6897,7 +6917,9 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         }
         DIBSECTION dib{};
         if (!bitmap(std::min(4096, x1 - x0), std::min(512, y1 - y0), dib)) return false;
-        Renderer renderer(target_.get(), params_.get(), RGB(color.r, color.g, color.b));
+        Renderer renderer(target_.get(),
+            (color.a == 255 && params_cleartype_ ? params_cleartype_ : params_gray_ ? params_gray_ : params_).get(),
+            RGB(color.r, color.g, color.b));
         // DirectWrite 在真实背景上应用系统 gamma、对比度和 ClearType 参数。
         // 不从黑底白字提取灰度掩膜，避免深浅主题使用同一掩膜导致笔画失真。
         auto row = [&](int index) {
@@ -7003,10 +7025,14 @@ public:
         interop_ = dwrite_owned(interop);
         if (FAILED(raw->CreateRenderingParams(&params))) { interop_.reset(); factory_.reset(); return; }
         params_ = dwrite_owned(params);
+        IDWriteRenderingParams* cleartype = nullptr;
+        if (SUCCEEDED(raw->CreateCustomRenderingParams(params->GetGamma(), params->GetEnhancedContrast(),
+            params->GetClearTypeLevel(), params->GetPixelGeometry(), DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL, &cleartype)))
+            params_cleartype_ = dwrite_owned(cleartype);
         IDWriteRenderingParams* natural = nullptr;
         if (SUCCEEDED(raw->CreateCustomRenderingParams(params->GetGamma(), params->GetEnhancedContrast(),
             params->GetClearTypeLevel(), params->GetPixelGeometry(), DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &natural)))
-            params_ = dwrite_owned(natural);
+            params_gray_ = dwrite_owned(natural);
         // DirectWrite 的通用 CJK 回退可能选到宋体；UI 正文应优先无衬线 UI 字体。
         // 映射仍由系统 shaping/fallback 引擎处理，只在主字体缺字时介入。
         IDWriteFactory2* factory2 = nullptr;
@@ -7502,6 +7528,8 @@ struct Ui::Impl {
     float width = 0.0f, height = 0.0f;
     float dt = 1.0f / 60.0f;
     float scale = 1.0f;
+    // 应用内字号倍率：只作用于文字（度量/绘制/光标/等宽），不改变控件布局坐标。
+    float text_scale = 1.0f;
     float clock = 0.0f;
     bool  animating = false;
     bool  frame_open = false;
@@ -7934,6 +7962,8 @@ struct Ui::Impl {
         return Rect(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
     }
     float px(float v) const { return v * scale; }
+    // 字体尺寸必须额外乘 text_scale；普通坐标不要走这里。
+    float font_px(float v) const { return v * scale * text_scale; }
 
     // ---- 仿射变换（只作用于绘制）----
     // x' = a*x + c*y + e ; y' = b*x + d*y + f   （之后统一乘 DPI 缩放）
@@ -8280,6 +8310,15 @@ void Ui::set_theme(const Theme& t) {
     }
 }
 float Ui::dpi_scale() const { return impl->scale; }
+void Ui::set_text_scale(float scale) {
+    scale = detail::clampf(scale, 0.75f, 1.6f);
+    if (std::abs(scale - impl->text_scale) < 0.001f) return;
+    impl->text_scale = scale;
+    // 度量缓存按物理字号分桶；倍率变化后旧桶不会再被命中，清掉避免堆积。
+    impl->adv_cache.clear();
+    impl->wrap_cache.clear(); impl->wrap_lru.clear(); impl->wrap_bytes = 0;
+}
+float Ui::text_scale() const { return impl->text_scale; }
 float Ui::width() const { return impl->width; }
 float Ui::height() const { return impl->height; }
 float Ui::time() const { return impl->clock; }
@@ -9404,13 +9443,13 @@ Transform Ui::transform() const {
 float Ui::text_width(const std::string& text, float font_size, int weight) const {
     if (!impl->text || text.empty()) return 0.0f;
     float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
-    return impl->text->measure(text, impl->px(fs), weight < 0 ? 400 : weight) / impl->scale;
+    return impl->text->measure(text, impl->font_px(fs), weight < 0 ? 400 : weight) / impl->scale;
 }
 
 float Ui::line_height(float font_size) const {
     float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
     if (!impl->text) return fs * 1.42f;
-    return impl->text->line_height(impl->px(fs), 400) / impl->scale;
+    return impl->text->line_height(impl->font_px(fs), 400) / impl->scale;
 }
 
 // -----------------------------------------------------------------------------
@@ -9426,20 +9465,20 @@ float Ui::line_height(float font_size) const {
 float Ui::mono_width(const std::string& text, float font_size, int weight) const {
     if (!impl->text || text.empty()) return 0.0f;
     const float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
-    return impl->text->measure_mono(text, impl->px(fs), weight) / impl->scale;
+    return impl->text->measure_mono(text, impl->font_px(fs), weight) / impl->scale;
 }
 
 float Ui::mono_advance(float font_size, int weight) const {
     const float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
     if (!impl->text) return fs * 0.6f;
     // 用 'M' 量：等宽字体里所有半角字符步进相同，'M' 不会退化成零宽。
-    return impl->text->measure_mono("M", impl->px(fs), weight) / impl->scale;
+    return impl->text->measure_mono("M", impl->font_px(fs), weight) / impl->scale;
 }
 
 float Ui::mono_ascent(float font_size, int weight) const {
     const float fs = font_size > 0.0f ? font_size : impl->theme.font_size;
     if (!impl->text) return fs * 1.1f;
-    return impl->text->ascent_mono(impl->px(fs), weight) / impl->scale;
+    return impl->text->ascent_mono(impl->font_px(fs), weight) / impl->scale;
 }
 
 void Ui::draw_mono_text(const std::string& text, float x, float y_top, const Color& c,
@@ -9455,7 +9494,7 @@ void Ui::draw_mono_text(const std::string& text, float x, float y_top, const Col
     }
     if (!impl->canvas || !impl->text || text.empty() || c.a == 0) return;
     const Rect clip = impl->effective_clip;     // w < 0 表示没裁
-    impl->text->draw_mono(*impl->canvas, text, impl->px(x), impl->px(y_top), impl->px(fs),
+    impl->text->draw_mono(*impl->canvas, text, impl->px(x), impl->px(y_top), impl->font_px(fs),
                           weight, c, clip);
 }
 
@@ -9673,7 +9712,7 @@ void Ui::draw_text(const std::string& text, const Rect& box, const Color& c, con
     const float tscale = impl->xf_scale();
     const float fs = st.font_size > 0.0f ? st.font_size : impl->theme.font_size;
     const int weight = st.font_weight > 0 ? st.font_weight : 400;
-    const float pfs = impl->px(fs) * tscale;      // 字体随变换缩放（不是把位图拉大）
+    const float pfs = impl->font_px(fs) * tscale;      // 字体随变换缩放（不是把位图拉大）
     const Rect pb = impl->xf_phys(box);
 
     // 文字裁剪到自身布局区域，防止内容越过容器边界。
@@ -9768,7 +9807,7 @@ float Ui::text_height(const std::string& text, float width, const Style& st) con
     const float fs = st.font_size > 0.0f ? st.font_size : impl->theme.font_size;
     const int   wt = st.font_weight > 0 ? st.font_weight : 400;
     const std::vector<std::string>& lines =
-        detail::wrap_layout(impl, text, impl->px(width), impl->px(fs), wt, st.wrap);
+        detail::wrap_layout(impl, text, impl->px(width), impl->font_px(fs), wt, st.wrap);
     const size_t n = lines.size();
     if (n == 0) return 0.0f;
     const float lh   = line_height(fs);
@@ -10294,11 +10333,12 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
 inline int caret_from_x(const Ui& ui, const std::string& s, float local_x, float font_size, int weight) {
     if (!ui.impl->text) return 0;
     std::vector<float> positions;
-    ui.impl->text->caret_positions(s, font_size * ui.dpi_scale(), weight, positions);
+    const float to_physical = ui.dpi_scale() * ui.text_scale();
+    ui.impl->text->caret_positions(s, font_size * to_physical, weight, positions);
     int best = 0;
     float best_d = 1e9f;
     for (size_t i = 0; i < positions.size(); ++i) {
-        float d = std::fabs(positions[i] / ui.dpi_scale() - local_x);
+        float d = std::fabs(positions[i] / to_physical - local_x);
         if (d < best_d) { best_d = d; best = int(i); }
     }
     return best;
@@ -10741,8 +10781,8 @@ void Ui::code_block(const std::string& code, const Rect& box, const Style& st) {
     if (total <= 0) return;
 
     // 行号列宽按最大行号量，右侧留 10px 间隙
-    const float pfs   = impl->px(fs);
-    const float pfs_s = impl->px(fs - 1.0f);
+    const float pfs   = impl->font_px(fs);
+    const float pfs_s = impl->font_px(fs - 1.0f);
     const std::string max_num = std::to_string(total);
     const float num_w = impl->text->measure_mono(max_num, pfs_s, 400) / impl->scale + 10.0f;
     const float gpad  = 12.0f;
@@ -15513,6 +15553,13 @@ struct Window::Impl {
         return delta;
     }
     std::chrono::steady_clock::time_point next_frame_at{};
+    // 后台业务节拍：窗口被遮挡/最小化时合成器可能不再发 frame callback，
+    // 但播放推进、自动下一首等逻辑不能停。run() 在最近一帧超过一个间隔后
+    // 调用 tick_cb；返回值为下次调用的毫秒间隔，0 表示停表。
+    std::function<int()> tick_cb;
+    std::chrono::steady_clock::time_point next_tick_at = std::chrono::steady_clock::time_point::max();
+    std::atomic<bool> tick_queued{false};
+    bool rendered_once = false;
     // 组件请求的连续重绘单独节流，避免动画令主循环忙等。
     bool self_repaint = false;
     // 连续动画的重绘预算（微秒/帧）。默认 60 Hz；Windows 创建窗口后会按当前
@@ -15760,7 +15807,11 @@ void  Window::set_move_fps(float fps) {
 void  Window::set_hover_skip(bool on) { impl->hover_skip = on; }
 
 // 调用方须保证窗口存活；后台线程必须在 Window 析构前结束。
-void Window::wake() { if (impl) impl->wake_signal.notify(); }
+void Window::wake() {
+    if (!impl) return;
+    impl->tick_queued.store(true, std::memory_order_relaxed);
+    impl->wake_signal.notify();
+}
 void Window::close() {
     if (!impl) return;
     impl->running.store(false);
@@ -22114,6 +22165,14 @@ void Window::set_frame_callback(std::function<void(Ui&)> frame) {
     }
 }
 
+void Window::set_tick_callback(std::function<int()> tick) {
+    if (!impl) return;
+    impl->tick_cb = std::move(tick);
+    impl->next_tick_at = impl->tick_cb ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point::max();
+    if (impl->tick_cb) impl->wake_signal.notify();
+}
+
 void Window::run(const std::function<void(Ui&)>& frame) {
     if (!ok()) return;
     auto& windows = detail::scheduled_windows();
@@ -22146,6 +22205,25 @@ void Window::run(const std::function<void(Ui&)>& frame) {
         }
         notify_closed();
         if (!impl->running) break;
+        // 后台业务节拍：正常帧回调里业务已经逐帧推进，这里只在超过 200ms
+        // 没有绘制时补一次。Wayland 窗口失焦/最小化后可能永远等不到
+        // wl_callback.done，渲染门控会挡住 frame，但播放推进不能停。
+        for (Window* window : snapshot) {
+            if (!live(window)) continue;
+            auto* o = window->impl;
+            if (!o->running || !o->tick_cb || !o->rendered_once) continue;
+            const auto now = Clock::now();
+            if (o->tick_queued.exchange(false, std::memory_order_relaxed))
+                o->next_tick_at = now;
+            if (now < o->next_tick_at) continue;
+            if (now - o->last_frame_at < std::chrono::milliseconds(200)) {
+                o->next_tick_at = o->last_frame_at + std::chrono::milliseconds(200);
+                continue;
+            }
+            const int delay = o->tick_cb();
+            o->next_tick_at = delay > 0 ? Clock::now() + std::chrono::milliseconds(delay)
+                                        : Clock::time_point::max();
+        }
         for (Window* window : snapshot) {
             if (!live(window)) continue;
             auto* o = window->impl;
@@ -22161,6 +22239,7 @@ void Window::run(const std::function<void(Ui&)>& frame) {
                                            : o->anim_budget_us;
                 o->self_repaint = false;
                 window->render();
+                o->rendered_once = true;
 #ifdef AINO_PLATFORM_WINDOWS
                 if (o->frame_log) detail::win_frame_log(o, uint64_t(
                     std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count()));
@@ -22195,6 +22274,12 @@ void Window::run(const std::function<void(Ui&)>& frame) {
             if (detail::x11_events_queued(static_cast<detail::X11State*>(o->native)))
                 limit(0);
 #endif
+            if (o->tick_cb && o->rendered_once) {
+                if (o->tick_queued.load(std::memory_order_relaxed)) limit(0);
+                if (o->next_tick_at != Clock::time_point::max())
+                    limit(int(std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(
+                        o->next_tick_at - Clock::now()).count())));
+            }
 #ifdef AINO_PLATFORM_WAYLAND
             if (!detail::wayland_can_render(static_cast<detail::WaylandState*>(o->native))) continue;
 #endif

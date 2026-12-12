@@ -292,6 +292,9 @@ int main(int argc, char** argv) {
 #endif
     }, [&desktop] { desktop.hide(); return desktop.hidden(); }});
     bool autostart = true;
+    // 后台节拍：窗口被 Wayland 合成器停帧或最小化时，仍按播放状态推进 tick，
+    // 保证播完自动下一首、暂停淡出后的 WASAPI 设备释放等逻辑不掉线。
+    win.set_tick_callback([] { tick(); return background_tick_interval_ms(); });
     win.run([&](aino::Ui& ui) {
         const auto begin = std::chrono::steady_clock::now();
         std::vector<std::string> opened_files;
@@ -341,6 +344,7 @@ int main(int argc, char** argv) {
             model.ui.lyric_overlay_error = desktop.lyrics_error();
             if (!overlay.enabled) ui::clear_floating_lyric_cache();
         }
+        ui.set_text_scale(float(model.ui.ui_font_percent) / 100.0f);
         if (!desktop.hidden()) ui::draw(ui, model);
 #if defined(AINO_PLATFORM_X11) || defined(AINO_PLATFORM_WAYLAND)
         if (diagnostics) {
