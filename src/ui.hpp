@@ -516,7 +516,7 @@ struct SeekBar {
     float drag_pos = 0.0f;
 };
 
-static bool seek_bar(Ctx& c, float value, float max_value, const Rect& box, SeekBar* st, float* committed, float hit_margin = 6.0f) {
+static bool seek_bar(Ctx& c, float value, float max_value, const Rect& box, SeekBar* st, float* committed, float hit_margin = 6.0f, bool live = false) {
     const auto& in = c.ui.input();
     const bool enabled = max_value > 0.001f;
     const bool available = c.ui.pointer_available();
@@ -539,6 +539,8 @@ static bool seek_bar(Ctx& c, float value, float max_value, const Rect& box, Seek
     if (st->dragging) {
         if (in.down[0]) {
             st->drag_pos = max_value * t_at_mouse();
+            // 音量需要边拖边生效；进度条仍只在松手时提交，避免拖动中反复 seek。
+            if (live && committed) { *committed = st->drag_pos; commit = true; }
         } else {
             commit = in.released[0];
             st->dragging = false;
@@ -2363,8 +2365,10 @@ static void paint_floating_lyrics(aino::detail::TextRenderer& text, const platfo
             const float y = pad + i * row_h + (row_h - line_h) * 0.5f;
             raster.left[size_t(i)] = (width - measured) * 0.5f;
             raster.text_width[size_t(i)] = measured;
+            // 透明歌词位图不能使用 ClearType 彩色子像素；alpha 254 让 Windows
+            // DirectWrite 走灰度覆盖率，随后按最大通道提取遮罩。
             text.draw(canvas, value, raster.left[size_t(i)], y, size, 600,
-                Color::white(), {0, pad + i * row_h, float(width), row_h});
+                Color(255, 255, 255, 254), {0, pad + i * row_h, float(width), row_h});
         }
 #ifdef _WIN32
         GdiFlush(); // GDI 完成文字写入后才读取覆盖率。
@@ -2441,7 +2445,7 @@ static void shortcuts_settings(Ctx& c, const Rect& area) {
     auto& state = c.model.ui;
     const bool compact = area.w < 500;
     const float info_h = compact ? 110.0f : 76.0f;
-    c.ui.draw_text("Ctrl+K 快速查找 · Ctrl+F 筛选 · Ctrl+O 打开音乐 · Ctrl+Z 撤销\n列表：↑↓ / Home / End 移动，Shift 连选，Ctrl+A 全选当前结果，Enter 播放，Delete 移除；Esc 取消选择或关闭面板。输入框内保留系统文字编辑快捷键。", {area.x, area.y, area.w - 16, info_h}, c.th.label2, Style().font(11).wrap_text().top());
+    c.ui.draw_text("Ctrl+K 快速查找 · Ctrl+F 筛选 · Ctrl+O 打开音乐 · Ctrl+Z 撤销\n应用内：Space 播放/暂停，↑↓ 音量，←→ 快退/快进 5 秒，音量条上滚轮调节。\n列表：↑↓ / Home / End 移动，Shift 连选，Ctrl+A 全选当前结果，Enter 播放，Delete 移除；Esc 取消选择或关闭面板。输入框内保留系统文字编辑快捷键，搜索框 Enter 直接搜索。", {area.x, area.y, area.w - 16, info_h}, c.th.label2, Style().font(11).wrap_text().top());
     bool changed = c.ui.checkbox(&state.shortcuts.enabled, "启用全局快捷键",
                                  {area.x, area.y + info_h + 10, area.w - 16, 28}, Style().font(12));
 #ifdef AINO_DESKTOP_WAYLAND
@@ -2485,7 +2489,7 @@ static void tab_settings(Ctx& c) {
         c.model.ui.update_settings = c.model.ui.overlay_settings = c.model.ui.audio_effects_open = false;
         if (selected == 4) list_backups();
     }
-    const float content_height = selected == 6 ? shortcuts_content_height(w) : selected == 4 ? 1070.0f : selected == 5 ? 510.0f : selected == 3 ? 500.0f : selected == 2 ? (c.model.ui.audio_effects_open ? 720.0f : 1210.0f) : selected == 1 ? 360.0f : c.model.ui.overlay_settings ? 1090.0f : c.model.ui.update_settings ? 454.0f + update_notes(c, x, w, 0, false) : 752.0f;
+    const float content_height = selected == 6 ? shortcuts_content_height(w) : selected == 4 ? 1070.0f : selected == 5 ? 510.0f : selected == 3 ? 500.0f : selected == 2 ? (c.model.ui.audio_effects_open ? 720.0f : 1210.0f) : selected == 1 ? 360.0f : c.model.ui.overlay_settings ? 1090.0f : c.model.ui.update_settings ? 454.0f + update_notes(c, x, w, 0, false) : 814.0f;
     const Rect viewport{x - focus_padding, 132, w + 2 * focus_padding, c.bar_y - 148};
     const int page = selected == 0 ? (c.model.ui.overlay_settings ? 10 : c.model.ui.update_settings ? 11 : 0)
         : selected == 2 && c.model.ui.audio_effects_open ? 12 : selected;
@@ -2553,7 +2557,7 @@ static void tab_settings(Ctx& c) {
             const float slider_w = compact ? 140.0f : 200.0f;
             static SeekBar volume;
             float value = 0;
-            if (seek_bar(c, c.model.ui.volume, 100, {x + w - slider_w - 56, group.y + 86, slider_w, 20}, &volume, &value)) set_volume(value);
+            if (seek_bar(c, c.model.ui.volume, 100, {x + w - slider_w - 56, group.y + 86, slider_w, 20}, &volume, &value, 6.0f, true)) set_volume(value);
             c.ui.draw_text(std::to_string(int(c.model.ui.volume)), {x + w - 46, group.y + 64, 30, 64}, c.th.label2, Style().font(11).right());
             settings_rule(c, group, group.y + 128);
             settings_label(c, "播放模式", {x, group.y + 128, w, 64});
@@ -2583,7 +2587,17 @@ static void tab_settings(Ctx& c) {
             c.ui.muted_text(audio::decoder_info(), {x + 2, dy + 152, w - 4, 36}, Style().font(10.5f).wrap_text().top());
             if (c.ui.button("播放诊断", {x, dy + 210, 94, 30}, Style().font(11))) error_details = {true, "播放诊断", playback_diagnostics()};
             c.ui.muted_text("查看播放阶段和缓冲情况，可复制用于反馈。报告不含链接、Cookie 或本地路径。", {x + 110, dy + 210, w - 110, 40}, Style().font(10.5f).wrap_text().top());
-            const Rect behavior{x, y + 730, w, 372};
+            const Rect font_group{x, y + 700, w, 62};
+            settings_group(c, "界面字号", font_group);
+            settings_label(c, "字号", {x, font_group.y, w, 62});
+            int font_level = c.model.ui.ui_font_percent >= 123 ? 2 : c.model.ui.ui_font_percent >= 108 ? 1 : 0;
+            if (c.ui.segmented({"标准", "较大", "特大"}, &font_level, {x + w - 196, font_group.y + 18, 180, 28}, Style().font(11))) {
+                c.model.ui.ui_font_percent = font_level == 2 ? 130 : font_level == 1 ? 115 : 100;
+                c.model.ui.config_dirty = true;
+                c.ui.request_animation_frame();
+            }
+            c.ui.tooltip({x, font_group.y, w - 64, 62}, "只放大界面文字，不改变窗口布局；对高分屏或小尺寸屏幕更易读。");
+            const Rect behavior{x, y + 792, w, 372};
             settings_group(c, "播放行为", behavior);
             bool* fields[]{&c.model.ui.smooth_playback, &c.model.ui.sleep_fade, &c.model.ui.pause_on_disconnect, &c.model.ui.pause_on_suspend, &c.model.ui.resume_after_suspend};
             const char* labels[]{"播放 / 暂停短淡入淡出（100 毫秒）", "定时停止前 5 秒淡出", "耳机断开或输出变化时暂停", "系统休眠时暂停", "唤醒后恢复此前的播放"};
@@ -2792,7 +2806,21 @@ static void player_bar(Ctx& c) {
     draw_speaker(c.ui, speaker, c.th.label2, c.model.ui.volume);
     c.ui.tooltip(speaker, "音量 " + std::to_string(int(c.model.ui.volume)) + "%");
     static SeekBar volume;
-    if (seek_bar(c, c.model.ui.volume, 100, {tools + 26, cy - 10, 72, 20}, &volume, &value)) set_volume(value);
+    static float wheel_acc = 0;
+    const auto& bar_input = c.ui.input();
+    if (c.ui.pointer_available() && std::fabs(bar_input.wheel) > 0.001f &&
+        Rect{tools, cy - 14, 102, 28}.contains(bar_input.mouse)) {
+        // 高精度滚轮/触控板会给出小于 1 的增量，累积到一格再调，避免丢步。
+        wheel_acc += bar_input.wheel;
+        const float steps = std::trunc(wheel_acc);
+        if (steps != 0) {
+            wheel_acc -= steps;
+            const float step = std::clamp(steps * 5.0f, -15.0f, 15.0f);
+            set_volume(c.model.ui.volume + step);
+            c.ui.request_animation_frame();
+        }
+    }
+    if (seek_bar(c, c.model.ui.volume, 100, {tools + 26, cy - 10, 72, 20}, &volume, &value, 6.0f, true)) set_volume(value);
     c.ui.fill_rect({tools + 111, cy - 10, 1, 20}, c.th.separator.scaled_alpha(0.7f));
     const Rect download{tools + 124, cy - 14, 28, 28}, favorite{tools + 156, cy - 14, 28, 28};
     const Rect lyrics{tools + 188, cy - 14, 28, 28}, queue{tools + 220, cy - 14, 28, 28};
@@ -3332,6 +3360,10 @@ static void compose(aino::Ui& ui, Ctx& c) {
     const auto current_scope = std::to_string(c.model.ui.tab) + "/" + c.model.playlist.playlist.key + "/" + c.model.playlist.catalog.id + (c.model.ui.queue_open ? "/queue" : "");
     if (previous_scope != current_scope) { focused_selection = nullptr; c.model.ui.keyboard_list_target.clear(); previous_scope = current_scope; }
     const bool modal = c.model.ui.close_dialog || artist_chooser.open || playback_source_chooser.open || error_details.open || c.model.ui.notifications_open || c.model.ui.restore_preview_open || c.model.ui.lyric_match_open || c.model.ui.shortcuts_open || c.model.ui.playlist_add_open || !c.model.ui.remove_playlist_key.empty() || c.model.ui.clear_action != ClearAction::None;
+    // 浮层在本帧关闭、或按钮在本帧清掉焦点时，不能把同一批按键再交给播放快捷键。
+    const bool had_focus_at_start = ui.focused_id() != nullptr;
+    const bool shortcuts_blocked_at_start = modal || c.model.ui.quick_open || song_menu.active ||
+        had_focus_at_start || ui.input().key_hit(KEY_TAB);
     const bool escape_focus = !modal && !c.model.ui.quick_open && ui.input().key_pressed[KEY_ESC] && ui.focused_id();
     list_keyboard_blocked = modal || c.model.ui.quick_open || song_menu.active || escape_focus;
     if (escape_focus) ui.set_focus(nullptr);
@@ -3381,6 +3413,33 @@ static void compose(aino::Ui& ui, Ctx& c) {
     else if (error_details.open) error_details_dialog(c);
     else if (c.model.ui.notifications_open) notifications_dialog(c);
     else clear_data_dialog(c);
+    // 播放快捷键放在控件处理之后：点击搜索框与空格同帧到达时，搜索框已拿到焦点，
+    // 这里的 focused_id() 会阻止空格同时切换播放。
+    if (!shortcuts_blocked_at_start && !song_menu.active && !ui.focused_id()) {
+        const auto& keys = ui.input();
+        const auto plain = [&](int key) {
+            return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
+        };
+        const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
+        bool handled = false;
+        if (keys.key_pressed[KEY_SPACE] && plain(KEY_SPACE)) {
+            toggle_pause(); handled = true;
+        }
+        if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain(KEY_UP)) {
+            set_volume(c.model.ui.volume + 5.0f); handled = true;
+        }
+        if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain(KEY_DOWN)) {
+            set_volume(c.model.ui.volume - 5.0f); handled = true;
+        }
+        const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
+        if (can_seek && keys.key_hit(KEY_LEFT) && plain(KEY_LEFT)) {
+            seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
+        }
+        if (can_seek && keys.key_hit(KEY_RIGHT) && plain(KEY_RIGHT)) {
+            seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
+        }
+        if (handled) ui.request_animation_frame();
+    }
     if (!c.model.ui.queue_open) { queue_viewport.visible = false; queue_drag = {}; }
 }
 

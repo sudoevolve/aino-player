@@ -275,6 +275,7 @@ struct UiState {
 
     // 外观
     bool dark = false;
+    int ui_font_percent = 100; // 界面字号：100 / 115 / 130，只缩放文本
     bool tray_enabled = true, window_hidden = false;
     int close_behavior = 0; // 0 询问，1 到托盘，2 退出；旧版 bool 仅保留配置兼容。
     bool close_dialog = false, close_remember = false;
@@ -464,6 +465,7 @@ void start(HostCallbacks host);
 void tick();
 void bootstrap(bool initial_search, bool smoke_test);
 void finish_frame(float frame_ms);
+int background_tick_interval_ms();
 void shutdown(bool smoke_test);
 void cancel_login(int site);
 void seek_playback(int milliseconds);
@@ -711,6 +713,11 @@ void load(UiState& state) {
         if (!v.empty()) state.ne_uid = v;
         v = read_line_value(line, "dark");
         if (!v.empty()) state.dark = (v != "0");
+        v = read_line_value(line, "ui_font_percent");
+        if (!v.empty()) {
+            const int percent = config_integer(v, 100, 100, 130);
+            state.ui_font_percent = percent >= 123 ? 130 : percent >= 108 ? 115 : 100;
+        }
         auto& overlay = state.lyric_overlay;
         const std::pair<const char*, bool*> overlay_flags[]{{"overlay_enabled", &overlay.enabled}, {"overlay_double_line", &overlay.double_line},
             {"overlay_locked", &overlay.locked}, {"overlay_translation", &overlay.translation}, {"overlay_topmost", &overlay.topmost}, {"overlay_karaoke", &overlay.karaoke}};
@@ -794,6 +801,7 @@ bool save(UiState& state) {
     std::fprintf(f, "close_to_tray=%d\ntray_enabled=%d\noutput_device=%s\n", state.close_behavior == 1, state.tray_enabled, state.output_device.c_str());
     std::fprintf(f, "close_behavior=%d\n", state.close_behavior);
     std::fprintf(f, "dark=%d\n", state.dark ? 1 : 0);
+    std::fprintf(f, "ui_font_percent=%d\n", state.ui_font_percent);
     std::fprintf(f, "prefer_downloaded=%d\nsmooth_playback=%d\nsleep_fade=%d\npause_on_disconnect=%d\npause_on_suspend=%d\nresume_after_suspend=%d\nauto_backup=%d\ndownload_playlist_key=%s\n",
         state.prefer_downloaded, state.smooth_playback, state.sleep_fade, state.pause_on_disconnect,
         state.pause_on_suspend, state.resume_after_suspend, state.auto_backup, state.download_playlist_key.c_str());
@@ -1047,7 +1055,7 @@ static std::string portable_preferences() {
         {"overlay_karaoke", g_ui.lyric_overlay.karaoke}, {"overlay_locked", g_ui.lyric_overlay.locked}})
         json += "," + library::quote(flag.first) + ":" + (flag.second ? "true" : "false");
     const auto& overlay = g_ui.lyric_overlay;
-    for (const auto& number : {std::make_pair("close_behavior", g_ui.close_behavior), {"overlay_font", overlay.font_size},
+    for (const auto& number : {std::make_pair("close_behavior", g_ui.close_behavior), {"ui_font_percent", g_ui.ui_font_percent}, {"overlay_font", overlay.font_size},
         {"overlay_width", overlay.width}, {"overlay_opacity", overlay.opacity}, {"overlay_background", overlay.background}})
         json += "," + library::quote(number.first) + ":" + std::to_string(number.second);
     json += ",\"overlay_sung\":" + std::to_string(overlay.sung_color) + ",\"overlay_unsung\":" + std::to_string(overlay.unsung_color) + ",\"overlay_bg_color\":" + std::to_string(overlay.background_color);
@@ -1306,6 +1314,61 @@ void play_step(int delta, bool automatic);
 void set_volume(float v);
 static bool save_config() { return config::save(g_ui); }
 
+// 搜索结果合并：首次搜索按相关度整体排序；“加载更多”必须保留已有列表的
+// 顺序，只对本页新结果排序后追加，否则旧条目会被新分数重新插到中间，
+// 列表看起来不再向下增长。新页里与旧结果同曲的 variant 仍原位合并。
+static std::vector<music::Track> merge_search_page(const std::vector<music::Track>& base,
+                                                   const std::vector<music::Track>& page,
+                                                   bool append, const std::string& keyword) {
+    std::vector<music::Track> merged;
+    std::map<std::string, size_t> index;
+    for (const auto& track : base) for (const auto& variant : track.variants)
+        music::detail::merge_into(merged, index, variant);
+    if (!append) {
+        for (const auto& track : page) for (const auto& variant : track.variants)
+            music::detail::merge_into(merged, index, variant);
+        for (auto& track : merged)
+            track.score = music::detail::relevance(track, music::core_title(keyword));
+        std::stable_sort(merged.begin(), merged.end(), [](const auto& a, const auto& b) {
+            if (std::abs(a.score - b.score) > 0.01) return a.score > b.score;
+            if (a.variants.size() != b.variants.size()) return a.variants.size() > b.variants.size();
+            return a.duration_ms > b.duration_ms;
+        });
+        return merged;
+    }
+
+    std::vector<music::Track> batch;
+    std::map<std::string, size_t> batch_index;
+    for (const auto& track : page) for (const auto& variant : track.variants)
+        music::detail::merge_into(batch, batch_index, variant);
+    for (auto& track : batch)
+        track.score = music::detail::relevance(track, music::core_title(keyword));
+    std::stable_sort(batch.begin(), batch.end(), [](const auto& a, const auto& b) {
+        if (std::abs(a.score - b.score) > 0.01) return a.score > b.score;
+        if (a.variants.size() != b.variants.size()) return a.variants.size() > b.variants.size();
+        return a.duration_ms > b.duration_ms;
+    });
+    for (auto& track : batch) {
+        bool matched = false;
+        for (const auto& variant : track.variants) {
+            const auto it = index.find(music::fingerprint(variant.title, variant.artist, variant.duration_ms));
+            if (it != index.end() && music::same_song(merged[it->second], variant)) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            for (auto& variant : track.variants) music::detail::merge_into(merged, index, std::move(variant));
+        } else {
+            const size_t slot = merged.size();
+            for (const auto& variant : track.variants)
+                index[music::fingerprint(variant.title, variant.artist, variant.duration_ms)] = slot;
+            merged.push_back(std::move(track));
+        }
+    }
+    return merged;
+}
+
 static void do_search(HostCallbacks* win, SearchRequest request) {
     auto st = request.settings;
     const int gen = request.generation;
@@ -1317,11 +1380,7 @@ static void do_search(HostCallbacks* win, SearchRequest request) {
     { std::lock_guard<std::mutex> lock(g_mu); if (request.append) base = g_as.results; old_reports = g_as.reports; }
     auto publish = [&](const music::SearchResult& result, bool done) {
         if (st.cancelled()) return;
-        std::vector<music::Track> merged;
-        std::map<std::string, size_t> index;
-        for (const auto* batch : std::array<const std::vector<music::Track>*, 2>{&base, &result.tracks})
-            for (const auto& track : *batch) for (const auto& variant : track.variants)
-                music::detail::merge_into(merged, index, variant);
+        std::vector<music::Track> merged = merge_search_page(base, result.tracks, request.append, request.keyword);
         std::lock_guard<std::mutex> lock(g_mu);
         if (gen != g_search.generation.load()) return;
         g_as.reports = result.reports;
@@ -1350,7 +1409,7 @@ static void do_search(HostCallbacks* win, SearchRequest request) {
                     if (music::variant_uid(track.variants[size_t(i)]) == old->second) { track.chosen = i; break; }
             }
         }
-        std::stable_sort(merged.begin(), merged.end(), [](const auto& a, const auto& b) {
+        if (!request.append) std::stable_sort(merged.begin(), merged.end(), [](const auto& a, const auto& b) {
             if (std::abs(a.score - b.score) > 0.01) return a.score > b.score;
             if (a.variants.size() != b.variants.size()) return a.variants.size() > b.variants.size();
             return a.duration_ms > b.duration_ms;
@@ -3958,6 +4017,7 @@ static void stop_playback() {
     }
     g_failed_tracks.clear();
     g_player.close();
+    g_player.release_device();
     cancel_preload(); g_current_media.reset(); g_gapless = {};
     g_ui.pos_ms = 0;
     g_ui.seek_to = -1;
@@ -4648,6 +4708,8 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
             if (prefs[key].type == js::Type::Number && std::isfinite(prefs[key].number)) target = int(std::clamp(prefs[key].number, double(low), double(high)));
         };
         number("close_behavior", g_ui.close_behavior, 0, 2);
+        number("ui_font_percent", g_ui.ui_font_percent, 100, 130);
+        g_ui.ui_font_percent = g_ui.ui_font_percent >= 123 ? 130 : g_ui.ui_font_percent >= 108 ? 115 : 100;
         auto& overlay = g_ui.lyric_overlay;
         number("overlay_font", overlay.font_size, 14, 64); number("overlay_width", overlay.width, 280, 1600);
         number("overlay_opacity", overlay.opacity, 20, 100); number("overlay_background", overlay.background, 0, 100);
@@ -6045,6 +6107,7 @@ void tick() {
         background::reap();
         for (const auto& error : background::take_errors()) toast("后台任务失败：" + error, 8000);
         drain_ui_mail();
+        g_player.idle_tick();
         maintain_source_checks();
         refresh_watched_folders();
         if (platform::ticks() >= g_toast_until.load()) {
@@ -6361,6 +6424,14 @@ void finish_frame(float frame_ms) {
 
         g_ui.frame_ms = g_ui.frame_ms * 0.9f + frame_ms * 0.1f;
         g_frame_ms_x10.store(int(g_ui.frame_ms * 10.0f));
+}
+int background_tick_interval_ms() {
+    const auto ps = g_snapshot.ps;
+    if (ps == PlayState::Playing || ps == PlayState::Resolving || ps == PlayState::Buffering || ps == PlayState::Ready)
+        return 250;
+    if (g_player.needs_idle_tick()) return 60;
+    if (g_ui.sleep_deadline || g_ui.sleep_after_track) return 1000;
+    return 0;
 }
 void shutdown(bool smoke_test) {
     { std::lock_guard<std::mutex> lock(g_queue_writer_mutex); g_shutdown.store(true); }

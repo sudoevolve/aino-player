@@ -713,6 +713,10 @@ struct Player::Impl {
     ma_sound sound{};
     bool context_ready = false, resources_ready = false, engine_ready = false, sound_ready = false, sequence_ready = false;
     bool device_fallback = false, offline = false;
+    bool device_running = false;
+    std::atomic<bool> intentional_stop{false};
+    bool pending_device_stop = false;
+    std::chrono::steady_clock::time_point stop_device_at{};
     std::string selected_device, error;
     std::vector<std::unique_ptr<Segment>> segments;
     std::atomic<Segment*> current{nullptr}, next{nullptr};
@@ -864,16 +868,42 @@ struct Player::Impl {
         }
         self.gain = final_gain; self.output_volume = volume_target;
     }
+    bool start_device() {
+        if (offline || !engine_ready || device_running) return true;
+        const auto rc = ma_engine_start(&engine);
+        if (rc != MA_SUCCESS) {
+            error = std::string("启动音频设备失败：") + ma_result_description(rc);
+            return false;
+        }
+        device_running = true; intentional_stop.store(false);
+        return true;
+    }
+    void stop_device() {
+        pending_device_stop = false;
+        if (offline || !engine_ready || !device_running) return;
+        // 先记下“主动停机”，WASAPI 的 stopped 通知不能把暂停误判成掉线。
+        intentional_stop.store(true);
+        ma_engine_stop(&engine);
+        device_running = false;
+    }
     bool ensure_engine() {
         if (engine_ready) return true;
         auto config = ma_engine_config_init();
         config.channels = 2; config.sampleRate = 48000; config.noDevice = offline;
+        // 暂停/待播时不要常驻 WASAPI 会话：引擎初始化后由 play() 显式启动设备。
+        config.noAutoStart = MA_TRUE;
         config.onProcess = process; config.pProcessUserData = this;
         config.notificationCallback = [](const ma_device_notification* event) {
             if (event->type != ma_device_notification_type_stopped && event->type != ma_device_notification_type_rerouted && event->type != ma_device_notification_type_interruption_began) return;
             auto* engine = static_cast<ma_engine*>(event->pDevice->pUserData);
             auto* self = engine ? static_cast<Impl*>(engine->pProcessUserData) : nullptr;
-            if (self) { if (self->pause_on_device.load()) self->safety_mute.store(true); self->device_changed.store(true); }
+            if (self) {
+                // 自己调用 ma_engine_stop 时也会收到 stopped 通知；不能在它之后
+                // 重置标记前把通知留给下一次续播，否则会被误判成设备掉线。
+                if (self->intentional_stop.load()) return;
+                if (self->pause_on_device.load()) self->safety_mute.store(true);
+                self->device_changed.store(true);
+            }
         };
         if (!offline && !context_ready) {
             const auto rc = ma_context_init(nullptr, 0, nullptr, &context);
@@ -900,6 +930,7 @@ struct Player::Impl {
         if (rc != MA_SUCCESS && config.pPlaybackDeviceID) { device_fallback = true; config.pPlaybackDeviceID = nullptr; rc = ma_engine_init(&config, &engine); }
         if (rc != MA_SUCCESS) { error = std::string("音频后端初始化失败：") + ma_result_description(rc); return false; }
         engine_ready = true; device_changed.store(false); safety_mute.store(false);
+        device_running = false; intentional_stop.store(false); pending_device_stop = false;
         static const ma_data_source_vtable vtable{read, seek, format, cursor, length, nullptr, 0};
         auto source_config = ma_data_source_config_init(); source_config.vtable = &vtable; sequence.owner = this;
         if (ma_data_source_init(&source_config, &sequence.base) != MA_SUCCESS) { error = "无法创建连续播放数据源"; return false; }
@@ -995,12 +1026,16 @@ bool Player::take_transition(uint64_t* token) {
 }
 void Player::close() {
     auto& p = *impl_;
+    p.pending_device_stop = false;
     if (p.sound_ready) { ma_sound_uninit(&p.sound); p.sound_ready = false; }
+    // 关闭播放即释放设备；下一次 play() 会显式 ma_engine_start。
+    p.stop_device();
     p.next.store(nullptr); p.current.store(nullptr); p.transitioned.store(0); p.staged = nullptr; p.segments.clear();
     p.read_failure.store(MA_SUCCESS);
 }
 void Player::shutdown() {
     close(); auto& p = *impl_;
+    p.stop_device();
     if (p.engine_ready) { ma_engine_uninit(&p.engine); p.engine_ready = false; }
     if (p.sequence_ready) { ma_data_source_uninit(&p.sequence.base); p.sequence_ready = false; }
     if (p.resources_ready) { ma_resource_manager_uninit(&p.resources); p.resources_ready = false; }
@@ -1009,17 +1044,41 @@ void Player::shutdown() {
 bool Player::play() {
     if (!impl_->sound_ready) return false;
     impl_->safety_mute.store(false);
+    impl_->pending_device_stop = false;
+    if (!impl_->start_device()) return false;
     ma_sound_set_stop_time_in_pcm_frames(&impl_->sound, ~(ma_uint64)0);
     ma_sound_set_fade_in_milliseconds(&impl_->sound, impl_->smooth.load() ? 0.0f : 1.0f, 1.0f, impl_->smooth.load() ? 100 : 0);
     const auto rc = ma_sound_start(&impl_->sound);
-    if (rc != MA_SUCCESS) impl_->error = std::string("启动播放失败：") + ma_result_description(rc);
+    if (rc != MA_SUCCESS) {
+        impl_->error = std::string("启动播放失败：") + ma_result_description(rc);
+        impl_->stop_device();
+    }
     return rc == MA_SUCCESS;
 }
 void Player::pause(bool fade) {
     if (!impl_->sound_ready) return;
-    if (fade && impl_->smooth.load() && !impl_->safety_mute.load()) ma_sound_stop_with_fade_in_milliseconds(&impl_->sound, 100);
-    else ma_sound_stop(&impl_->sound);
+    const bool fading = fade && impl_->smooth.load() && !impl_->safety_mute.load();
+    if (fading) {
+        ma_sound_stop_with_fade_in_milliseconds(&impl_->sound, 100);
+        // 等淡出真正结束再停设备；主线程 tick 会在 150ms 后调用 stop_device。
+        if (!impl_->offline && impl_->engine_ready) {
+            impl_->pending_device_stop = true;
+            impl_->stop_device_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        }
+    } else {
+        ma_sound_stop(&impl_->sound);
+        impl_->stop_device();
+    }
 }
+void Player::idle_tick() {
+    auto& p = *impl_;
+    if (!p.pending_device_stop) return;
+    if (std::chrono::steady_clock::now() < p.stop_device_at) return;
+    p.pending_device_stop = false;
+    p.stop_device();
+}
+bool Player::needs_idle_tick() const { return impl_->pending_device_stop; }
+void Player::release_device() { impl_->stop_device(); }
 void Player::resume() { play(); }
 bool Player::is_playing() const { return impl_->sound_ready && ma_sound_is_playing(&impl_->sound); }
 bool Player::is_ended() const {
@@ -1069,9 +1128,15 @@ void Player::set_equalizer(const EqualizerSettings& settings) {
 bool Player::render(float* samples, size_t frames) { return impl_->offline && impl_->engine_ready && ma_engine_read_pcm_frames(&impl_->engine, samples, frames, nullptr) == MA_SUCCESS; }
 void Player::set_device(const std::string& id) { shutdown(); impl_->selected_device = id; impl_->device_fallback = false; }
 bool Player::take_device_change() {
+    // 暂停/关闭时我们主动停了设备；WASAPI 的 stopped 通知不能触发掉线恢复。
+    if (impl_->intentional_stop.load()) {
+        impl_->device_changed.store(false);
+        return false;
+    }
     const auto* device = impl_->engine_ready && !impl_->offline ? ma_engine_get_device(&impl_->engine) : nullptr;
     const bool notified = impl_->device_changed.exchange(false);
-    return impl_->sound_ready && (notified || (device && ma_device_get_state(device) == ma_device_state_stopped));
+    return impl_->sound_ready && (notified ||
+        (impl_->device_running && device && ma_device_get_state(device) == ma_device_state_stopped));
 }
 bool Player::take_device_fallback() { const bool value = impl_->device_fallback; impl_->device_fallback = false; return value; }
 const std::string& Player::error() const {

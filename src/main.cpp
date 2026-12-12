@@ -292,9 +292,10 @@ int main(int argc, char** argv) {
 #endif
     }, [&desktop] { desktop.hide(); return desktop.hidden(); }});
     bool autostart = true;
-    win.run([&](aino::Ui& ui) {
-        const auto begin = std::chrono::steady_clock::now();
-        std::vector<std::string> opened_files;
+    std::vector<std::string> opened_files;
+    // 桌面事件（媒体键、托盘、文件打开）必须在绘制门控之外消费；Wayland 隐藏后
+    // 没有 frame 回调，只在 frame 里读队列会让唤醒命令一直滞留。
+    auto pump_desktop = [&] {
         for (const auto& event : desktop.events()) {
             if (event.action == platform::MediaAction::Show) { desktop.show(); activate_window(); }
             else if (event.action == platform::MediaAction::Quit) win.close();
@@ -306,9 +307,49 @@ int main(int argc, char** argv) {
                 desktop.show(); activate_window(); startup_ui.query = event.track; startup_ui.tab = 0; start_search();
             } else media_action(event);
         }
+    };
+    // MPRIS/托盘状态与悬浮歌词在隐藏时也要更新；不能只依赖 frame 回调。
+    auto publish_desktop_state = [&](auto& model) {
+        if (smoke_test) return;
+        const auto& playing = model.playback;
+        platform::MediaState state;
+        state.uid = playing.now_uid; state.title = playing.now_title; state.artist = playing.now_artist;
+        state.album = playing.now_track.album; state.artwork = playing.now_cover;
+        state.position_ms = static_cast<long long>(model.ui.pos_ms); state.duration_ms = static_cast<long long>(model.ui.dur_ms);
+        state.playing = playing.ps == PlayState::Playing; state.paused = playing.ps == PlayState::Paused;
+        state.volume = int(model.ui.volume); state.shuffle = model.ui.play_mode == PlayMode::Shuffle;
+        state.loop = model.ui.play_mode == PlayMode::RepeatOne ? 2 : model.ui.play_mode == PlayMode::RepeatAll ? 1 : 0;
+        state.can_seek = !state.uid.empty() && state.duration_ms > 0;
+        desktop.set_shortcuts(startup_ui.shortcuts);
+        desktop.update(state, model.ui.tray_enabled);
+        const auto lyric_text = floating_lyric_text();
+        const auto lyric_progress = floating_lyric_progress();
+        auto& overlay = model.ui.lyric_overlay;
+        if (desktop.update_lyrics(overlay, lyric_text.first, lyric_text.second, lyric_progress, win.dpi_scale(),
+            [&](uint8_t* pixels, int width, int height, float scale, void* dc) {
+                ui::paint_floating_lyrics(*win.impl->text, overlay, lyric_text, lyric_progress, pixels, width, height, scale, dc);
+            })) model.ui.config_dirty = true;
+        model.ui.lyric_overlay_error = desktop.lyrics_error();
+        if (!overlay.enabled) ui::clear_floating_lyric_cache();
+    };
+    // 后台节拍：窗口被 Wayland 合成器停帧或最小化时，仍按播放状态推进 tick，
+    // 保证播完自动下一首、暂停淡出后的 WASAPI 设备释放等逻辑不掉线。
+    win.set_tick_callback([&] {
+        pump_desktop();
+        tick();
+        auto model = view_model();
+        publish_desktop_state(model);
+        return background_tick_interval_ms();
+    });
+    win.run([&](aino::Ui& ui) {
+        const auto begin = std::chrono::steady_clock::now();
+        pump_desktop();
         startup_ui.window_hidden = desktop.hidden();
         startup_ui.media_available = desktop.media_available(); startup_ui.tray_available = desktop.tray_available();
         tick();
+        // 帧回调里已经推进过业务；把下一次后台节拍截止时间交给主循环。
+        // 不能在这里 wake()，否则每次播放帧都会额外请求一次绘制。
+        win.schedule_tick(background_tick_interval_ms());
         auto model = view_model();
         if (model.ui.dark != theme_dark) {
             theme_dark = model.ui.dark;
@@ -319,28 +360,8 @@ int main(int argc, char** argv) {
             if (!startup_files.empty()) open_local_files(std::move(startup_files));
         }
         if (!opened_files.empty()) open_local_files(std::move(opened_files));
-        if (!smoke_test) {
-            const auto& playing = model.playback;
-            platform::MediaState state;
-            state.uid = playing.now_uid; state.title = playing.now_title; state.artist = playing.now_artist;
-            state.album = playing.now_track.album; state.artwork = playing.now_cover;
-            state.position_ms = static_cast<long long>(model.ui.pos_ms); state.duration_ms = static_cast<long long>(model.ui.dur_ms);
-            state.playing = playing.ps == PlayState::Playing; state.paused = playing.ps == PlayState::Paused;
-            state.volume = int(model.ui.volume); state.shuffle = model.ui.play_mode == PlayMode::Shuffle;
-            state.loop = model.ui.play_mode == PlayMode::RepeatOne ? 2 : model.ui.play_mode == PlayMode::RepeatAll ? 1 : 0;
-            state.can_seek = !state.uid.empty() && state.duration_ms > 0;
-            desktop.set_shortcuts(startup_ui.shortcuts);
-            desktop.update(state, model.ui.tray_enabled);
-            const auto lyric_text = floating_lyric_text();
-            const auto lyric_progress = floating_lyric_progress();
-            auto& overlay = model.ui.lyric_overlay;
-            if (desktop.update_lyrics(overlay, lyric_text.first, lyric_text.second, lyric_progress, win.dpi_scale(),
-                [&](uint8_t* pixels, int width, int height, float scale, void* dc) {
-                    ui::paint_floating_lyrics(*win.impl->text, overlay, lyric_text, lyric_progress, pixels, width, height, scale, dc);
-                })) model.ui.config_dirty = true;
-            model.ui.lyric_overlay_error = desktop.lyrics_error();
-            if (!overlay.enabled) ui::clear_floating_lyric_cache();
-        }
+        publish_desktop_state(model);
+        ui.set_text_scale(float(model.ui.ui_font_percent) / 100.0f);
         if (!desktop.hidden()) ui::draw(ui, model);
 #if defined(AINO_PLATFORM_X11) || defined(AINO_PLATFORM_WAYLAND)
         if (diagnostics) {

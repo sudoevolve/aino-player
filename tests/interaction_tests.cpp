@@ -50,7 +50,7 @@ static void wayland_backend_checks() {
     check(text->cache_stats().faces <= initial.faces + 1, "Wayland text reuses bounded font faces");
     player::set_wayland_visibility(window, false);
     auto* state = static_cast<detail::WaylandState*>(window.impl->native);
-    check(!state->visible && detail::wayland_can_render(state), "hidden window continues business scheduling");
+    check(!state->visible && !detail::wayland_can_render(state), "hidden window stops submitting frames");
     window.render([](Ui&) {});
     check(!state->frame, "hidden window never submits a frame callback");
     player::set_wayland_visibility(window, true);
@@ -104,6 +104,15 @@ static void linux_backend_checks() {
         check(window.dpi_scale() == 1 && window.width() == 220 && window.height() == 140,
               "high_dpi=false ignores desktop scale and environment override");
         unsetenv("AINO_SCALE");
+    }
+    {
+        // 渲染循环空闲时也要能跑业务节拍，模拟 Wayland 后台停帧。
+        WindowConfig config; config.width = 180; config.height = 100;
+        aino::Window window(config); check(window.ok(), "tick test window creation");
+        int ticks = 0;
+        window.set_tick_callback([&] { ++ticks; window.close(); return 0; });
+        window.run([](aino::Ui&) {});
+        check(ticks == 1, "background tick runs while the frame loop is idle");
     }
     XDestroyWindow(desktop, owner); XCloseDisplay(desktop);
     detail::UnixTextRenderer renderer; renderer.init(1, "sans", "monospace");
@@ -326,6 +335,8 @@ static void windows_event_wakeup_checks() {
     check(SetPropW(handle, L"AinoEventWakeTest", &context) != FALSE, "attach desktop wakeup fixture");
     const auto procedure = +[](HWND target, UINT message, WPARAM w, LPARAM l) -> LRESULT {
         auto* value = static_cast<Context*>(GetPropW(target, L"AinoEventWakeTest"));
+        // SetWindowLongPtrW 返回前也可能向新窗口过程派发消息，此时 previous 尚未写回。
+        if (!value || !value->previous) return DefWindowProcW(target, message, w, l);
         if (message == WM_APP + 211) {
             value->pending.push_back(int(w));
             value->window.wake();

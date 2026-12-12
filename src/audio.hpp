@@ -90,6 +90,12 @@ public:
     bool play();
     void pause(bool fade = true);
     void resume();
+    /** @brief 主线程节拍：淡出结束后释放 WASAPI 设备，避免暂停时常驻 ACTIVE 会话。 */
+    void idle_tick();
+    /** @brief 是否还有待执行的延迟停设备动作（供后台 tick 决定是否继续唤醒）。 */
+    bool needs_idle_tick() const;
+    /** @brief 立即停止音频设备但保留引擎与声音，供停止播放/切设备前调用。 */
+    void release_device();
     bool is_playing() const;
     bool is_ended() const;
     bool stream_failed() const;
