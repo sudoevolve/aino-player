@@ -19983,7 +19983,7 @@ struct WaylandState {
     Vec2 click_position;
     bool key_down[KEY_COUNT]{}, key_pressed[KEY_COUNT]{};
     int mapped_keys[768]{};
-    bool key_ctrl[KEY_COUNT]{}, key_shift[KEY_COUNT]{}, key_alt[KEY_COUNT]{};
+    bool key_ctrl[KEY_COUNT]{}, key_shift[KEY_COUNT]{}, key_alt[KEY_COUNT]{}, key_super[KEY_COUNT]{};
     unsigned char key_repeat[KEY_COUNT]{};
     void *context = nullptr, *keymap = nullptr, *xkb_state = nullptr;
     void *compose_table = nullptr, *compose = nullptr, *cursor_theme = nullptr;
@@ -20223,7 +20223,7 @@ inline void wayland_key_event(WaylandState* s, uint32_t key, bool down, bool rep
             s->key_down[mapped] = down;
             if (down) s->key_pressed[mapped] = true;
         }
-        if (down) {
+        if (down && !repeat) {
             s->key_ctrl[mapped] = s->key_down[KEY_CTRL];
             s->key_shift[mapped] = s->key_down[KEY_SHIFT];
             s->key_alt[mapped] = s->key_down[KEY_ALT];

@@ -337,7 +337,8 @@ int main(int argc, char** argv) {
     win.set_tick_callback([&] {
         pump_desktop();
         tick();
-        publish_desktop_state(view_model());
+        auto model = view_model();
+        publish_desktop_state(model);
         return background_tick_interval_ms();
     });
     win.run([&](aino::Ui& ui) {
