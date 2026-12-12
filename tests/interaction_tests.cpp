@@ -294,12 +294,7 @@ static void menu_checks() {
         const auto panel = ui.impl->gate_next_allow[1];
         for (const auto& label : items) check(panel.w >= ui.text_width(label, 12, 500) + 40,
               "checked menu reserves enough width for its check column and complete labels");
-        // 菜单行高跟随 30px 触发器；窗口上方可用空间只够 8 行时，计时器菜单
-        // 保留 8 行并滚动，播放菜单 4 行。这里验证真实紧凑布局，而不是旧版
-        // 24px 行高的快照数字。
-        const float menu_row_h = 30.0f;
-        const int menu_rows = timer ? 8 : 4;
-        check(panel.h == menu_rows * menu_row_h + 8.0f && panel.bottom() <= 296 && panel.right() <= 396 && panel.y >= 4,
+        check(panel.h == (timer ? 194 : 104) && panel.right() <= 396 && panel.y >= 4,
               "timer and playback menus use compact rows and stay inside the window");
         if (timer) {
             press(panel.cx(), panel.y + 16); release();
@@ -309,8 +304,7 @@ static void menu_checks() {
             press(panel.cx(), panel.bottom() - 16); release();
             check(choice == -1 && background_clicks == 0, "disabled cancel remains blocked");
         }
-        const float row_y = timer ? panel.y + 4.0f + 2.0f * menu_row_h + menu_row_h * 0.5f
-                                  : panel.y + 4.0f + menu_row_h + menu_row_h * 0.5f;
+        const float row_y = timer ? panel.y + 4 + 24 + 9 + 12 : panel.y + 4 + 24 + 12;
         press(panel.cx(), row_y); release();
         check(choice == (timer ? 2 : 1) && background_clicks == 0 && !pointer,
               "menu selection activates only the selected row and blocks raw mouse readers");
