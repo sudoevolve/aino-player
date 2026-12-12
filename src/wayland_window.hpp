@@ -3,8 +3,8 @@
 
 #ifdef AINO_PLATFORM_WAYLAND
 namespace player {
-/** @brief UI 线程控制主表面的映射；隐藏后 aino 仍派发业务帧，不提交新图像。
- * @note 此处集中使用 aino v0.5.4 内部协议接口；升级库时须对照原生窗口状态检查。
+/** @brief UI 线程控制主表面的映射；隐藏后停止提交 frame，业务节拍由 Window::run 维持。
+ * @note 只操作 aino 当前原生窗口状态；升级库时须对照 WaylandState 字段检查。
  */
 inline void set_wayland_visibility(aino::Window &window, bool visible) {
     auto *state = static_cast<aino::detail::WaylandState *>(window.impl->native);
@@ -13,22 +13,18 @@ inline void set_wayland_visibility(aino::Window &window, bool visible) {
     namespace wl = aino::detail::wl;
     if (!visible) {
         wl::local_destroy(state->frame);
+        // attach(NULL) + commit：从合成器解除映射。保留 xdg 角色，恢复时直接重挂缓冲区。
         wl::request(state->surface, 1, static_cast<wl::Proxy *>(nullptr), 0, 0);
         wl::request(state->surface, 6);
         state->visible = false;
+        state->configured = false;
         state->completed_frame = false;
     } else {
-        // 部分 compositor 在复用旧角色时不再 configure；重建角色后走完整初始序列。
-        wl::destroy(state->decoration);
-        wl::destroy(state->toplevel);
-        wl::destroy(state->xdg_surface);
         state->visible = true;
-        state->configured = false;
-        aino::detail::wayland_create_role(state);
-        if (!state->xdg_surface || !state->toplevel) {
-            aino::detail::wayland_fail(state, "cannot recreate the player window role");
-            return;
-        }
+        // 角色没有销毁；直接允许下一帧 attach 缓冲区并 commit 映射。
+        state->configured = true;
+        state->completed_frame = false;
+        state->resize_pending = true;
         wl::request(state->surface, 6);
     }
     aino::detail::wayland_flush(state);

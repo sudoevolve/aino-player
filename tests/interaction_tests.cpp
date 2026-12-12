@@ -50,7 +50,7 @@ static void wayland_backend_checks() {
     check(text->cache_stats().faces <= initial.faces + 1, "Wayland text reuses bounded font faces");
     player::set_wayland_visibility(window, false);
     auto* state = static_cast<detail::WaylandState*>(window.impl->native);
-    check(!state->visible && detail::wayland_can_render(state), "hidden window continues business scheduling");
+    check(!state->visible && !detail::wayland_can_render(state), "hidden window stops submitting frames");
     window.render([](Ui&) {});
     check(!state->frame, "hidden window never submits a frame callback");
     player::set_wayland_visibility(window, true);

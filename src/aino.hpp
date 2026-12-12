@@ -19943,6 +19943,7 @@ struct WaylandState {
     uint32_t content_hint = 0, content_purpose = 0, sent_hint = 0, sent_purpose = 0;
     uint64_t text_focus = 0;
     bool configured = false, failed = false, flush_blocked = false;
+    bool visible = true; // 被托盘/最小化隐藏时停止提交 frame；业务节拍由 Window::run 维持。
     bool completed_frame = false;
     bool pointer_inside = false, keyboard_inside = false, text_entered = false, text_enabled = false;
     bool clipboard_reading = false;
@@ -20002,7 +20003,7 @@ inline void wayland_dispatch(WaylandState* s) {
 }
 
 inline bool wayland_can_render(const WaylandState* s) {
-    if (!s || !s->configured || s->failed || s->frame) return false;
+    if (!s || !s->visible || !s->configured || s->failed || s->frame) return false;
     if (s->buffers.size() < 3) return true;
     for (const auto& buffer : s->buffers) if (!buffer->busy) return true;
     return false;
