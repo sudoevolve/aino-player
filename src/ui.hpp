@@ -3360,8 +3360,10 @@ static void compose(aino::Ui& ui, Ctx& c) {
     const auto current_scope = std::to_string(c.model.ui.tab) + "/" + c.model.playlist.playlist.key + "/" + c.model.playlist.catalog.id + (c.model.ui.queue_open ? "/queue" : "");
     if (previous_scope != current_scope) { focused_selection = nullptr; c.model.ui.keyboard_list_target.clear(); previous_scope = current_scope; }
     const bool modal = c.model.ui.close_dialog || artist_chooser.open || playback_source_chooser.open || error_details.open || c.model.ui.notifications_open || c.model.ui.restore_preview_open || c.model.ui.lyric_match_open || c.model.ui.shortcuts_open || c.model.ui.playlist_add_open || !c.model.ui.remove_playlist_key.empty() || c.model.ui.clear_action != ClearAction::None;
-    // 浮层在本帧关闭时不能把同一批按键再交给播放快捷键。
-    const bool shortcuts_blocked_at_start = modal || c.model.ui.quick_open || song_menu.active;
+    // 浮层在本帧关闭、或按钮在本帧清掉焦点时，不能把同一批按键再交给播放快捷键。
+    const bool had_focus_at_start = ui.focused_id() != nullptr;
+    const bool shortcuts_blocked_at_start = modal || c.model.ui.quick_open || song_menu.active ||
+        had_focus_at_start || ui.input().key_hit(KEY_TAB);
     const bool escape_focus = !modal && !c.model.ui.quick_open && ui.input().key_pressed[KEY_ESC] && ui.focused_id();
     list_keyboard_blocked = modal || c.model.ui.quick_open || song_menu.active || escape_focus;
     if (escape_focus) ui.set_focus(nullptr);
