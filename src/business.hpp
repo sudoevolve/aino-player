@@ -1351,8 +1351,8 @@ static std::vector<music::Track> merge_search_page(const std::vector<music::Trac
     for (auto& track : batch) {
         bool matched = false;
         for (const auto& variant : track.variants) {
-            const auto it = index.find(music::detail::fingerprint(variant.title, variant.artist, variant.duration_ms));
-            if (it != index.end() && music::detail::same_song(merged[it->second], variant)) {
+            const auto it = index.find(music::fingerprint(variant.title, variant.artist, variant.duration_ms));
+            if (it != index.end() && music::same_song(merged[it->second], variant)) {
                 matched = true;
                 break;
             }
@@ -1362,7 +1362,7 @@ static std::vector<music::Track> merge_search_page(const std::vector<music::Trac
         } else {
             const size_t slot = merged.size();
             for (const auto& variant : track.variants)
-                index[music::detail::fingerprint(variant.title, variant.artist, variant.duration_ms)] = slot;
+                index[music::fingerprint(variant.title, variant.artist, variant.duration_ms)] = slot;
             merged.push_back(std::move(track));
         }
     }

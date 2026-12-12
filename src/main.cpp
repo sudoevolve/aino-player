@@ -312,6 +312,9 @@ int main(int argc, char** argv) {
         startup_ui.window_hidden = desktop.hidden();
         startup_ui.media_available = desktop.media_available(); startup_ui.tray_available = desktop.tray_available();
         tick();
+        // 帧回调里已经推进过业务；若当前需要后台节拍，叫醒主循环让
+        // Window::run 记录下一次到期时间，窗口随后被遮挡也能继续自动切歌。
+        if (background_tick_interval_ms() > 0) win.wake();
         auto model = view_model();
         if (model.ui.dark != theme_dark) {
             theme_dark = model.ui.dark;

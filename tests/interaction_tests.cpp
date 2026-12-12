@@ -105,6 +105,15 @@ static void linux_backend_checks() {
               "high_dpi=false ignores desktop scale and environment override");
         unsetenv("AINO_SCALE");
     }
+    {
+        // 渲染循环空闲时也要能跑业务节拍，模拟 Wayland 后台停帧。
+        WindowConfig config; config.width = 180; config.height = 100;
+        aino::Window window(config); check(window.ok(), "tick test window creation");
+        int ticks = 0;
+        window.set_tick_callback([&] { ++ticks; window.close(); return 0; });
+        window.run([](aino::Ui&) {});
+        check(ticks == 1, "background tick runs while the frame loop is idle");
+    }
     XDestroyWindow(desktop, owner); XCloseDisplay(desktop);
     detail::UnixTextRenderer renderer; renderer.init(1, "sans", "monospace");
     const auto width = renderer.measure("字体共享 Memory", 14, 400);

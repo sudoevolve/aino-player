@@ -2032,6 +2032,14 @@ public:
      */
     float dpi_scale() const;              // 例如 1.5
     /**
+     * @brief 设置全局文字倍率（只影响文本度量与绘制，不改变控件布局坐标）。
+     * @param scale 钳制到 0.75..1.6；默认 1.0。
+     * @note 用于应用内的“界面字号”设置；改动后应重绘一帧。
+     */
+    void set_text_scale(float scale);
+    /** @brief 读取当前全局文字倍率。 */
+    float text_scale() const;
+    /**
      * @brief 读取当前帧客户区宽度。
      * @return 逻辑像素宽度。
      */
@@ -3569,14 +3577,6 @@ public:
      * @return 例如 1.5 表示 150%；可随窗口所在显示器变化。
      */
     float dpi_scale() const;
-    /**
-     * @brief 设置全局文字倍率（只影响文本度量与绘制，不改变控件布局坐标）。
-     * @param scale 钳制到 0.75..1.6；默认 1.0。
-     * @note 用于应用内的“界面字号”设置；改动后应重绘一帧。
-     */
-    void set_text_scale(float scale);
-    /** @brief 读取当前全局文字倍率。 */
-    float text_scale() const;
     /**
      * @brief 查询窗口是否已停止运行。
      * @return 收到关闭请求或窗口循环结束时为 true。
@@ -10333,12 +10333,12 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
 inline int caret_from_x(const Ui& ui, const std::string& s, float local_x, float font_size, int weight) {
     if (!ui.impl->text) return 0;
     std::vector<float> positions;
-    const float to_physical = ui.dpi_scale() * ui.text_scale();
-    ui.impl->text->caret_positions(s, font_size * to_physical, weight, positions);
+    const float scale = ui.dpi_scale();
+    ui.impl->text->caret_positions(s, font_size * scale * ui.text_scale(), weight, positions);
     int best = 0;
     float best_d = 1e9f;
     for (size_t i = 0; i < positions.size(); ++i) {
-        float d = std::fabs(positions[i] / to_physical - local_x);
+        float d = std::fabs(positions[i] / scale - local_x);
         if (d < best_d) { best_d = d; best = int(i); }
     }
     return best;

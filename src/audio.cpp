@@ -713,7 +713,8 @@ struct Player::Impl {
     ma_sound sound{};
     bool context_ready = false, resources_ready = false, engine_ready = false, sound_ready = false, sequence_ready = false;
     bool device_fallback = false, offline = false;
-    bool device_running = false, intentional_stop = false;
+    bool device_running = false;
+    std::atomic<bool> intentional_stop{false};
     bool pending_device_stop = false;
     std::chrono::steady_clock::time_point stop_device_at{};
     std::string selected_device, error;
@@ -874,14 +875,14 @@ struct Player::Impl {
             error = std::string("启动音频设备失败：") + ma_result_description(rc);
             return false;
         }
-        device_running = true; intentional_stop = false;
+        device_running = true; intentional_stop.store(false);
         return true;
     }
     void stop_device() {
         pending_device_stop = false;
         if (offline || !engine_ready || !device_running) return;
         // 先记下“主动停机”，WASAPI 的 stopped 通知不能把暂停误判成掉线。
-        intentional_stop = true;
+        intentional_stop.store(true);
         ma_engine_stop(&engine);
         device_running = false;
     }
@@ -896,7 +897,13 @@ struct Player::Impl {
             if (event->type != ma_device_notification_type_stopped && event->type != ma_device_notification_type_rerouted && event->type != ma_device_notification_type_interruption_began) return;
             auto* engine = static_cast<ma_engine*>(event->pDevice->pUserData);
             auto* self = engine ? static_cast<Impl*>(engine->pProcessUserData) : nullptr;
-            if (self) { if (self->pause_on_device.load()) self->safety_mute.store(true); self->device_changed.store(true); }
+            if (self) {
+                // 自己调用 ma_engine_stop 时也会收到 stopped 通知；不能在它之后
+                // 重置标记前把通知留给下一次续播，否则会被误判成设备掉线。
+                if (self->intentional_stop.load()) return;
+                if (self->pause_on_device.load()) self->safety_mute.store(true);
+                self->device_changed.store(true);
+            }
         };
         if (!offline && !context_ready) {
             const auto rc = ma_context_init(nullptr, 0, nullptr, &context);
@@ -923,7 +930,7 @@ struct Player::Impl {
         if (rc != MA_SUCCESS && config.pPlaybackDeviceID) { device_fallback = true; config.pPlaybackDeviceID = nullptr; rc = ma_engine_init(&config, &engine); }
         if (rc != MA_SUCCESS) { error = std::string("音频后端初始化失败：") + ma_result_description(rc); return false; }
         engine_ready = true; device_changed.store(false); safety_mute.store(false);
-        device_running = false; intentional_stop = false; pending_device_stop = false;
+        device_running = false; intentional_stop.store(false); pending_device_stop = false;
         static const ma_data_source_vtable vtable{read, seek, format, cursor, length, nullptr, 0};
         auto source_config = ma_data_source_config_init(); source_config.vtable = &vtable; sequence.owner = this;
         if (ma_data_source_init(&source_config, &sequence.base) != MA_SUCCESS) { error = "无法创建连续播放数据源"; return false; }
@@ -1122,7 +1129,7 @@ bool Player::render(float* samples, size_t frames) { return impl_->offline && im
 void Player::set_device(const std::string& id) { shutdown(); impl_->selected_device = id; impl_->device_fallback = false; }
 bool Player::take_device_change() {
     // 暂停/关闭时我们主动停了设备；WASAPI 的 stopped 通知不能触发掉线恢复。
-    if (impl_->intentional_stop) {
+    if (impl_->intentional_stop.load()) {
         impl_->device_changed.store(false);
         return false;
     }

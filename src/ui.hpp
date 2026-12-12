@@ -2365,8 +2365,10 @@ static void paint_floating_lyrics(aino::detail::TextRenderer& text, const platfo
             const float y = pad + i * row_h + (row_h - line_h) * 0.5f;
             raster.left[size_t(i)] = (width - measured) * 0.5f;
             raster.text_width[size_t(i)] = measured;
+            // 透明歌词位图不能使用 ClearType 彩色子像素；alpha 254 让 Windows
+            // DirectWrite 走灰度覆盖率，随后按最大通道提取遮罩。
             text.draw(canvas, value, raster.left[size_t(i)], y, size, 600,
-                Color::white(), {0, pad + i * row_h, float(width), row_h});
+                Color(255, 255, 255, 254), {0, pad + i * row_h, float(width), row_h});
         }
 #ifdef _WIN32
         GdiFlush(); // GDI 完成文字写入后才读取覆盖率。
@@ -2804,12 +2806,19 @@ static void player_bar(Ctx& c) {
     draw_speaker(c.ui, speaker, c.th.label2, c.model.ui.volume);
     c.ui.tooltip(speaker, "音量 " + std::to_string(int(c.model.ui.volume)) + "%");
     static SeekBar volume;
+    static float wheel_acc = 0;
     const auto& bar_input = c.ui.input();
     if (c.ui.pointer_available() && std::fabs(bar_input.wheel) > 0.001f &&
         Rect{tools, cy - 14, 102, 28}.contains(bar_input.mouse)) {
-        const float step = std::clamp(std::round(bar_input.wheel) * 5.0f, -15.0f, 15.0f);
-        set_volume(c.model.ui.volume + step);
-        c.ui.request_animation_frame();
+        // 高精度滚轮/触控板会给出小于 1 的增量，累积到一格再调，避免丢步。
+        wheel_acc += bar_input.wheel;
+        const float steps = std::trunc(wheel_acc);
+        if (steps != 0) {
+            wheel_acc -= steps;
+            const float step = std::clamp(steps * 5.0f, -15.0f, 15.0f);
+            set_volume(c.model.ui.volume + step);
+            c.ui.request_animation_frame();
+        }
     }
     if (seek_bar(c, c.model.ui.volume, 100, {tools + 26, cy - 10, 72, 20}, &volume, &value, 6.0f, true)) set_volume(value);
     c.ui.fill_rect({tools + 111, cy - 10, 1, 20}, c.th.separator.scaled_alpha(0.7f));
@@ -3372,20 +3381,20 @@ static void compose(aino::Ui& ui, Ctx& c) {
         if (!ui.focused_id()) {
             const bool list_owns_vertical = focused_selection && !focused_selection->ids.empty();
             bool handled = false;
-            if (keys.key_pressed[KEY_SPACE] && !keys.ctrl_of(KEY_SPACE) && !keys.shift_of(KEY_SPACE) && !keys.alt_of(KEY_SPACE)) {
+            if (keys.key_pressed[KEY_SPACE] && !keys.ctrl_of(KEY_SPACE) && !keys.shift_of(KEY_SPACE) && !keys.alt_of(KEY_SPACE) && !keys.super()) {
                 toggle_pause(); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_UP) && !keys.ctrl_of(KEY_UP) && !keys.shift_of(KEY_UP) && !keys.alt_of(KEY_UP)) {
+            if (!list_owns_vertical && keys.key_hit(KEY_UP) && !keys.ctrl_of(KEY_UP) && !keys.shift_of(KEY_UP) && !keys.alt_of(KEY_UP) && !keys.super()) {
                 set_volume(c.model.ui.volume + 5.0f); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && !keys.ctrl_of(KEY_DOWN) && !keys.shift_of(KEY_DOWN) && !keys.alt_of(KEY_DOWN)) {
+            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && !keys.ctrl_of(KEY_DOWN) && !keys.shift_of(KEY_DOWN) && !keys.alt_of(KEY_DOWN) && !keys.super()) {
                 set_volume(c.model.ui.volume - 5.0f); handled = true;
             }
             const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
-            if (can_seek && keys.key_hit(KEY_LEFT) && !keys.ctrl_of(KEY_LEFT) && !keys.shift_of(KEY_LEFT) && !keys.alt_of(KEY_LEFT)) {
+            if (can_seek && keys.key_hit(KEY_LEFT) && !keys.ctrl_of(KEY_LEFT) && !keys.shift_of(KEY_LEFT) && !keys.alt_of(KEY_LEFT) && !keys.super()) {
                 seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
             }
-            if (can_seek && keys.key_hit(KEY_RIGHT) && !keys.ctrl_of(KEY_RIGHT) && !keys.shift_of(KEY_RIGHT) && !keys.alt_of(KEY_RIGHT)) {
+            if (can_seek && keys.key_hit(KEY_RIGHT) && !keys.ctrl_of(KEY_RIGHT) && !keys.shift_of(KEY_RIGHT) && !keys.alt_of(KEY_RIGHT) && !keys.super()) {
                 seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
             }
             if (handled) ui.request_animation_frame();
