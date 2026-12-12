@@ -3379,25 +3379,28 @@ static void compose(aino::Ui& ui, Ctx& c) {
         // ↑↓ 在列表获得键盘焦点时留给列表选择，避免和翻歌冲突。
         const auto& keys = ui.input();
         if (!ui.focused_id()) {
-            const bool plain = !keys.ctrl() && !keys.shift() && !keys.alt() && !keys.super();
+            // 按事件发生时的修饰位判断，避免 Ctrl 松开与方向键落在同一批消息时误触。
+            const auto plain = [&](int key) {
+                return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
+            };
             // 列表只要仍持有键盘焦点（即使 Ctrl+A 后清空了 ids），方向键都归列表；
             // 不能再同时调音量。
             const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
             bool handled = false;
-            if (keys.key_pressed[KEY_SPACE] && plain) {
+            if (keys.key_pressed[KEY_SPACE] && plain(KEY_SPACE)) {
                 toggle_pause(); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain) {
+            if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain(KEY_UP)) {
                 set_volume(c.model.ui.volume + 5.0f); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain) {
+            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain(KEY_DOWN)) {
                 set_volume(c.model.ui.volume - 5.0f); handled = true;
             }
             const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
-            if (can_seek && keys.key_hit(KEY_LEFT) && plain) {
+            if (can_seek && keys.key_hit(KEY_LEFT) && plain(KEY_LEFT)) {
                 seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
             }
-            if (can_seek && keys.key_hit(KEY_RIGHT) && plain) {
+            if (can_seek && keys.key_hit(KEY_RIGHT) && plain(KEY_RIGHT)) {
                 seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
             }
             if (handled) ui.request_animation_frame();

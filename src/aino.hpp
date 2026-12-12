@@ -1445,6 +1445,10 @@ struct Input {
      */
     bool key_alt[KEY_COUNT]   = {};
     /**
+     * @brief 键首次按下时捕获的 Super 状态；自动重复仍按该次按下的修饰位过滤。
+     */
+    bool key_super[KEY_COUNT] = {};
+    /**
      * @brief 本帧 UTF-8 文本提交；与键码分开，可能包含 Tab。
      */
     std::string text_input;     // 本帧输入的 UTF-8 文本（多行编辑可能包含 Tab）
@@ -15902,6 +15906,7 @@ struct Win32State {
     bool  key_ctrl[KEY_COUNT]    = {};
     bool  key_shift[KEY_COUNT]   = {};
     bool  key_alt[KEY_COUNT]     = {};
+    bool  key_super[KEY_COUNT]   = {};
     uint32_t high_surrogate = 0;
 };
 
@@ -16460,6 +16465,7 @@ inline LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 s->key_ctrl[k]  = s->key_down[KEY_CTRL];
                 s->key_shift[k] = s->key_down[KEY_SHIFT];
                 s->key_alt[k]   = s->key_down[KEY_ALT];
+                s->key_super[k] = s->key_down[KEY_SUPER];
             } else {
                 if (s->key_repeat[k] < 255) ++s->key_repeat[k];
             }
@@ -16682,6 +16688,7 @@ inline void win_feed_input(Win32State* s) {
         in.key_ctrl[i]    = s->key_ctrl[i];
         in.key_shift[i]   = s->key_shift[i];
         in.key_alt[i]     = s->key_alt[i];
+        in.key_super[i]   = s->key_super[i];
     }
     in.dragging = s->btn_down[0];
 
@@ -17985,6 +17992,7 @@ struct X11State {
     bool  key_ctrl[KEY_COUNT]  = {};
     bool  key_shift[KEY_COUNT] = {};
     bool  key_alt[KEY_COUNT]   = {};
+    bool  key_super[KEY_COUNT] = {};
 };
 
 inline std::vector<X11State*>& x11_clipboard_windows() {
@@ -18415,7 +18423,7 @@ inline void x11_feed_input(X11State* s) {
     in.text_input = s->text_in;
     for (int i = 0; i < KEY_COUNT; ++i) {
         in.key_down[i] = s->key_down[i]; in.key_pressed[i] = s->key_pressed[i]; in.key_repeat[i] = s->key_repeat[i];
-        in.key_ctrl[i] = s->key_ctrl[i]; in.key_shift[i] = s->key_shift[i]; in.key_alt[i] = s->key_alt[i];
+        in.key_ctrl[i] = s->key_ctrl[i]; in.key_shift[i] = s->key_shift[i]; in.key_alt[i] = s->key_alt[i]; in.key_super[i] = s->key_super[i];
     }
     in.dragging = s->btn_down[0];
     for (int i = 0; i < 3; ++i) { s->btn_pressed[i] = false; s->btn_released[i] = false; }
@@ -18649,6 +18657,7 @@ inline bool x11_handle(X11State* s, XEvent& e) {
                 s->key_ctrl[k]  = s->key_down[KEY_CTRL];
                 s->key_shift[k] = s->key_down[KEY_SHIFT];
                 s->key_alt[k]   = s->key_down[KEY_ALT];
+                s->key_super[k] = s->key_down[KEY_SUPER];
             } else if (s->key_repeat[k] < 255) ++s->key_repeat[k];
             s->key_down[k] = true;
         }
@@ -20218,6 +20227,7 @@ inline void wayland_key_event(WaylandState* s, uint32_t key, bool down, bool rep
             s->key_ctrl[mapped] = s->key_down[KEY_CTRL];
             s->key_shift[mapped] = s->key_down[KEY_SHIFT];
             s->key_alt[mapped] = s->key_down[KEY_ALT];
+            s->key_super[mapped] = s->key_down[KEY_SUPER];
         }
     }
     if (!down) s->mapped_keys[key] = KEY_NONE;
@@ -21161,6 +21171,7 @@ inline void wayland_feed_input(WaylandState* s) {
         input.key_ctrl[i] = s->key_ctrl[i];
         input.key_shift[i] = s->key_shift[i];
         input.key_alt[i] = s->key_alt[i];
+        input.key_super[i] = s->key_super[i];
         s->key_pressed[i] = false; s->key_repeat[i] = 0;
     }
 }
@@ -21525,6 +21536,7 @@ struct CocoaState {
     bool  key_ctrl[KEY_COUNT]  = {};
     bool  key_shift[KEY_COUNT] = {};
     bool  key_alt[KEY_COUNT]   = {};
+    bool  key_super[KEY_COUNT] = {};
     // present 生成、drawRect: 取用的图像。换新的一帧前要把旧的放掉，否则逐帧泄漏。
     CGImageRef pending_image = nullptr;
 };
@@ -21581,7 +21593,7 @@ inline void cocoa_feed_input(CocoaState* s) {
     for (int i = 0; i < KEY_COUNT; ++i) {
         in.key_down[i] = s->key_down[i]; in.key_pressed[i] = s->key_pressed[i];
         in.key_repeat[i] = s->key_repeat[i];
-        in.key_ctrl[i] = s->key_ctrl[i]; in.key_shift[i] = s->key_shift[i]; in.key_alt[i] = s->key_alt[i];
+        in.key_ctrl[i] = s->key_ctrl[i]; in.key_shift[i] = s->key_shift[i]; in.key_alt[i] = s->key_alt[i]; in.key_super[i] = s->key_super[i];
     }
     in.dragging = s->btn_down[0];
     for (int i = 0; i < 3; ++i) { s->btn_pressed[i] = false; s->btn_released[i] = false; }

@@ -335,6 +335,8 @@ static void windows_event_wakeup_checks() {
     check(SetPropW(handle, L"AinoEventWakeTest", &context) != FALSE, "attach desktop wakeup fixture");
     const auto procedure = +[](HWND target, UINT message, WPARAM w, LPARAM l) -> LRESULT {
         auto* value = static_cast<Context*>(GetPropW(target, L"AinoEventWakeTest"));
+        // SetWindowLongPtrW 返回前也可能向新窗口过程派发消息，此时 previous 尚未写回。
+        if (!value || !value->previous) return DefWindowProcW(target, message, w, l);
         if (message == WM_APP + 211) {
             value->pending.push_back(int(w));
             value->window.wake();
