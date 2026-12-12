@@ -46,3 +46,10 @@ jobs:
       - name: Run solved-issue regressions
         # 既有 UI 快照与 Windows 唤醒夹具不在本次范围内；其余回归必须通过。
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E "ui_capture_lifecycle|windows_event_wakeup"
+      - name: Build Windows installer
+        run: python tools/build_installer.py --exe build/Release/aino_player.exe --output dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer
+          path: dist/*.exe
+          if-no-files-found: error
