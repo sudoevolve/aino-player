@@ -3360,6 +3360,8 @@ static void compose(aino::Ui& ui, Ctx& c) {
     const auto current_scope = std::to_string(c.model.ui.tab) + "/" + c.model.playlist.playlist.key + "/" + c.model.playlist.catalog.id + (c.model.ui.queue_open ? "/queue" : "");
     if (previous_scope != current_scope) { focused_selection = nullptr; c.model.ui.keyboard_list_target.clear(); previous_scope = current_scope; }
     const bool modal = c.model.ui.close_dialog || artist_chooser.open || playback_source_chooser.open || error_details.open || c.model.ui.notifications_open || c.model.ui.restore_preview_open || c.model.ui.lyric_match_open || c.model.ui.shortcuts_open || c.model.ui.playlist_add_open || !c.model.ui.remove_playlist_key.empty() || c.model.ui.clear_action != ClearAction::None;
+    // 浮层在本帧关闭时不能把同一批按键再交给播放快捷键。
+    const bool shortcuts_blocked_at_start = modal || c.model.ui.quick_open || song_menu.active;
     const bool escape_focus = !modal && !c.model.ui.quick_open && ui.input().key_pressed[KEY_ESC] && ui.focused_id();
     list_keyboard_blocked = modal || c.model.ui.quick_open || song_menu.active || escape_focus;
     if (escape_focus) ui.set_focus(nullptr);
@@ -3411,7 +3413,7 @@ static void compose(aino::Ui& ui, Ctx& c) {
     else clear_data_dialog(c);
     // 播放快捷键放在控件处理之后：点击搜索框与空格同帧到达时，搜索框已拿到焦点，
     // 这里的 focused_id() 会阻止空格同时切换播放。
-    if (!modal && !c.model.ui.quick_open && !song_menu.active && !ui.focused_id()) {
+    if (!shortcuts_blocked_at_start && !song_menu.active && !ui.focused_id()) {
         const auto& keys = ui.input();
         const auto plain = [&](int key) {
             return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
