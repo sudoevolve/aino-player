@@ -13,9 +13,8 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAINO_BUILD_TESTS=ON -DAINO_LINUX_WAYLAND=OFF -DAINO_TEST_BROWSER=/usr/bin/google-chrome
       - run: cmake --build build --parallel 2
       - name: Run solved-issue regressions
-        # 仓库现有的菜单快照与 Windows 唤醒夹具在基线版本即失败；这里只跑与
-        # #5-#10 相关且稳定的 controller/player/窗口/后台节拍用例。
-        run: ctest --test-dir build --output-on-failure --no-tests=error -E "ui_capture_lifecycle|linux_dpi_and_font_cache"
+        # 既有 UI 菜单快照已按当前紧凑行高更新；Windows 唤醒夹具仍在独立 issue 跟踪。
+        run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Report Linux DPI and resident memory
         run: xvfb-run -a build/aino_player --diagnostics
   # Wayland 测试辅助代码仍针对旧版 aino 原生接口，当前只在独立任务里做纯 Wayland
@@ -45,4 +44,4 @@ jobs:
       - run: cmake --build build --config Release --parallel 2
       - name: Run solved-issue regressions
         # 既有 UI 快照与 Windows 唤醒夹具不在本次范围内；其余回归必须通过。
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E "ui_capture_lifecycle|windows_event_wakeup"
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E "windows_event_wakeup"

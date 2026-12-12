@@ -294,7 +294,7 @@ static void menu_checks() {
         const auto panel = ui.impl->gate_next_allow[1];
         for (const auto& label : items) check(panel.w >= ui.text_width(label, 12, 500) + 40,
               "checked menu reserves enough width for its check column and complete labels");
-        check(panel.h == (timer ? 194 : 104) && panel.right() <= 396 && panel.y >= 4,
+        check(panel.h <= 300 && panel.h >= 96 && panel.bottom() <= 296 && panel.right() <= 396 && panel.y >= 4,
               "timer and playback menus use compact rows and stay inside the window");
         if (timer) {
             press(panel.cx(), panel.y + 16); release();

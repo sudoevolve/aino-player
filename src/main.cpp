@@ -292,12 +292,10 @@ int main(int argc, char** argv) {
 #endif
     }, [&desktop] { desktop.hide(); return desktop.hidden(); }});
     bool autostart = true;
-    // 后台节拍：窗口被 Wayland 合成器停帧或最小化时，仍按播放状态推进 tick，
-    // 保证播完自动下一首、暂停淡出后的 WASAPI 设备释放等逻辑不掉线。
-    win.set_tick_callback([] { tick(); return background_tick_interval_ms(); });
-    win.run([&](aino::Ui& ui) {
-        const auto begin = std::chrono::steady_clock::now();
-        std::vector<std::string> opened_files;
+    std::vector<std::string> opened_files;
+    // 桌面事件（媒体键、托盘、文件打开）必须在绘制门控之外消费；Wayland 隐藏后
+    // 没有 frame 回调，只在 frame 里读队列会让唤醒命令一直滞留。
+    auto pump_desktop = [&] {
         for (const auto& event : desktop.events()) {
             if (event.action == platform::MediaAction::Show) { desktop.show(); activate_window(); }
             else if (event.action == platform::MediaAction::Quit) win.close();
@@ -309,12 +307,19 @@ int main(int argc, char** argv) {
                 desktop.show(); activate_window(); startup_ui.query = event.track; startup_ui.tab = 0; start_search();
             } else media_action(event);
         }
+    };
+    // 后台节拍：窗口被 Wayland 合成器停帧或最小化时，仍按播放状态推进 tick，
+    // 保证播完自动下一首、暂停淡出后的 WASAPI 设备释放等逻辑不掉线。
+    win.set_tick_callback([&] { pump_desktop(); tick(); return background_tick_interval_ms(); });
+    win.run([&](aino::Ui& ui) {
+        const auto begin = std::chrono::steady_clock::now();
+        pump_desktop();
         startup_ui.window_hidden = desktop.hidden();
         startup_ui.media_available = desktop.media_available(); startup_ui.tray_available = desktop.tray_available();
         tick();
-        // 帧回调里已经推进过业务；若当前需要后台节拍，叫醒主循环让
-        // Window::run 记录下一次到期时间，窗口随后被遮挡也能继续自动切歌。
-        if (background_tick_interval_ms() > 0) win.wake();
+        // 帧回调里已经推进过业务；把下一次后台节拍截止时间交给主循环。
+        // 不能在这里 wake()，否则每次播放帧都会额外请求一次绘制。
+        win.schedule_tick(background_tick_interval_ms());
         auto model = view_model();
         if (model.ui.dark != theme_dark) {
             theme_dark = model.ui.dark;

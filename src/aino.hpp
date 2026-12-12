@@ -3660,6 +3660,12 @@ public:
      *       允许提交 frame callback 时仍会按间隔执行，用于播放推进和自动切歌。
      */
     void set_tick_callback(std::function<int()> tick);
+    /**
+     * @brief 仅调整下一次后台 tick 的截止时间，不请求绘制。
+     * @param delay_ms 毫秒；<=0 表示停表。用于 frame 回调已经推进业务后同步调度。
+     * @note 只能在 UI 线程调用；tick 回调本身仍由 run() 派发。
+     */
+    void schedule_tick(int delay_ms);
 
     // 单步：给需要自己控制循环的人用
     /**
@@ -6679,6 +6685,7 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
     std::shared_ptr<IDWriteRenderingParams> params_gray_;
     std::shared_ptr<IDWriteFontFallback> fallback_;
     std::shared_ptr<IDWriteBitmapRenderTarget> target_;
+    std::shared_ptr<IDWriteBitmapRenderTarget1> target1_;
     std::shared_ptr<IDWriteFontCollection> collection_;
     DwriteFontLoader loader_;
     bool loader_registered_ = false;
@@ -6820,6 +6827,9 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
             IDWriteBitmapRenderTarget* raw = nullptr;
             if (FAILED(interop_->CreateBitmapRenderTarget(nullptr, width, height, &raw))) return false;
             target_ = dwrite_owned(raw);
+            IDWriteBitmapRenderTarget1* target1 = nullptr;
+            if (target_ && SUCCEEDED(target_->QueryInterface(IID_PPV_ARGS(&target1))))
+                target1_ = dwrite_owned(target1);
             target_->SetPixelsPerDip(1);
             target_w_ = width; target_h_ = height;
         } else if (width > target_w_ || height > target_h_) {
@@ -6920,6 +6930,8 @@ class DirectWriteTextRenderer : public GdiTextRenderer {
         Renderer renderer(target_.get(),
             (color.a == 255 && params_cleartype_ ? params_cleartype_ : params_gray_ ? params_gray_ : params_).get(),
             RGB(color.r, color.g, color.b));
+        if (target1_) target1_->SetTextAntialiasMode(color.a == 255
+            ? DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE : DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         // DirectWrite 在真实背景上应用系统 gamma、对比度和 ClearType 参数。
         // 不从黑底白字提取灰度掩膜，避免深浅主题使用同一掩膜导致笔画失真。
         auto row = [&](int index) {
@@ -7089,7 +7101,7 @@ public:
         layout_clock_ = 0;
         formats_.clear();
         layout_bytes_ = 0;
-        target_.reset(); target_w_ = target_h_ = 0;
+        target_.reset(); target1_.reset(); target_w_ = target_h_ = 0;
         collection_.reset();
         if (loader_registered_ && factory_) factory_->UnregisterFontCollectionLoader(&loader_);
         loader_registered_ = false;
@@ -22172,6 +22184,11 @@ void Window::set_tick_callback(std::function<int()> tick) {
     impl->next_tick_at = impl->tick_cb ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point::max();
     if (impl->tick_cb) impl->wake_signal.notify();
+}
+void Window::schedule_tick(int delay_ms) {
+    if (!impl) return;
+    impl->next_tick_at = delay_ms > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms)
+                                      : std::chrono::steady_clock::time_point::max();
 }
 
 void Window::run(const std::function<void(Ui&)>& frame) {

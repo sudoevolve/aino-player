@@ -3379,24 +3379,25 @@ static void compose(aino::Ui& ui, Ctx& c) {
         // ↑↓ 在列表获得键盘焦点时留给列表选择，避免和翻歌冲突。
         const auto& keys = ui.input();
         if (!ui.focused_id()) {
+            const bool plain = !keys.ctrl() && !keys.shift() && !keys.alt() && !keys.super();
             // 列表只要仍持有键盘焦点（即使 Ctrl+A 后清空了 ids），方向键都归列表；
             // 不能再同时调音量。
             const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
             bool handled = false;
-            if (keys.key_pressed[KEY_SPACE] && !keys.ctrl_of(KEY_SPACE) && !keys.shift_of(KEY_SPACE) && !keys.alt_of(KEY_SPACE) && !keys.super()) {
+            if (keys.key_pressed[KEY_SPACE] && plain) {
                 toggle_pause(); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_UP) && !keys.ctrl_of(KEY_UP) && !keys.shift_of(KEY_UP) && !keys.alt_of(KEY_UP) && !keys.super()) {
+            if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain) {
                 set_volume(c.model.ui.volume + 5.0f); handled = true;
             }
-            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && !keys.ctrl_of(KEY_DOWN) && !keys.shift_of(KEY_DOWN) && !keys.alt_of(KEY_DOWN) && !keys.super()) {
+            if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain) {
                 set_volume(c.model.ui.volume - 5.0f); handled = true;
             }
             const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
-            if (can_seek && keys.key_hit(KEY_LEFT) && !keys.ctrl_of(KEY_LEFT) && !keys.shift_of(KEY_LEFT) && !keys.alt_of(KEY_LEFT) && !keys.super()) {
+            if (can_seek && keys.key_hit(KEY_LEFT) && plain) {
                 seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
             }
-            if (can_seek && keys.key_hit(KEY_RIGHT) && !keys.ctrl_of(KEY_RIGHT) && !keys.shift_of(KEY_RIGHT) && !keys.alt_of(KEY_RIGHT) && !keys.super()) {
+            if (can_seek && keys.key_hit(KEY_RIGHT) && plain) {
                 seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
             }
             if (handled) ui.request_animation_frame();

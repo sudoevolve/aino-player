@@ -17,12 +17,16 @@ int main() {
     int ticks = 0;
     window.set_tick_callback([&] {
         ++ticks;
-        window.close();
-        return 0;
+        if (ticks >= 2) {
+            window.close();
+            return 0;
+        }
+        // 第一次返回正间隔，必须依赖 run() 重新排期才能等到第二次。
+        return 30;
     });
     window.run([](aino::Ui&) {});
-    if (ticks != 1) {
-        std::fprintf(stderr, "expected one background tick, got %d\n", ticks);
+    if (ticks != 2) {
+        std::fprintf(stderr, "expected two background ticks, got %d\n", ticks);
         return 1;
     }
     return 0;

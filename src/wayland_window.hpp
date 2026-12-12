@@ -21,10 +21,16 @@ inline void set_wayland_visibility(aino::Window &window, bool visible) {
         state->completed_frame = false;
     } else {
         state->visible = true;
-        // 角色没有销毁；直接允许下一帧 attach 缓冲区并 commit 映射。
-        state->configured = true;
+        // 角色没有销毁；先空提交触发 compositor 重新 configure，确认后再挂缓冲区，
+        // 避免在未确认的 xdg_surface 上提交首帧。
+        state->configured = false;
         state->completed_frame = false;
         state->resize_pending = true;
+        if (state->toplevel) {
+            wl::request(state->toplevel, 2, state->owner->cfg.title.c_str());
+            wl::request(state->toplevel, 3, state->owner->cfg.app_id.empty() ? "aino" : state->owner->cfg.app_id.c_str());
+            aino::detail::wayland_size_hints(state);
+        }
         wl::request(state->surface, 6);
     }
     aino::detail::wayland_flush(state);
