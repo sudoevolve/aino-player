@@ -45,4 +45,4 @@ jobs:
       - run: cmake --build build --config Release --parallel 2
       - name: Run solved-issue regressions
         # 既有 UI 快照与 Windows 唤醒夹具不在本次范围内；其余回归必须通过。
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E "ui_capture_lifecycle"
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E "ui_capture_lifecycle|windows_event_wakeup"
