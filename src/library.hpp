@@ -289,7 +289,7 @@ inline Playlist scan_folder(const std::string& input, bool recursive, std::strin
         if (ec) { error = "无法读取文件大小，原歌单保留：" + path; return out; }
         const auto time = platform::fs::last_write_time(file, ec);
         if (ec) { error = "无法读取文件时间，原歌单保留：" + path; return out; }
-        Playlist::FileStamp stamp{size, std::to_string(time.time_since_epoch().count())};
+        Playlist::FileStamp stamp{size, std::to_string(static_cast<long long>(time.time_since_epoch().count()))};
         const auto found = old.find(path);
         const auto cached = previous ? previous->files.find(path) : out.files.end();
         out.files.emplace(path, stamp);
@@ -425,8 +425,8 @@ public:
         for (auto& p : playlists) if (p.key == playlist.key) { p = std::move(playlist); return; }
         playlists.push_back(std::move(playlist));
     }
-    bool save(const std::string& path, std::string& err, const std::string& preferences = {}) const {
-        std::string out = "{\"version\":1,\"playlists\":[";
+    bool encode_json(std::string& out, std::string& err, const std::string& preferences = {}) const {
+        out = "{\"version\":1,\"playlists\":[";
         bool first = true;
         for (const auto& p : playlists) {
             if (!first) out += ',';
@@ -468,6 +468,11 @@ public:
         }
         out += "}\n";
         if (out.size() > 64 * 1024 * 1024) { err = "本地资料库超过 64 MiB，原文件已保留"; return false; }
+        return true;
+    }
+    bool save(const std::string& path, std::string& err, const std::string& preferences = {}) const {
+        std::string out;
+        if (!encode_json(out, err, preferences)) return false;
         const auto tmp = path + ".tmp";
         auto* f = platform::fopen(tmp, "wb");
         if (!f) { err = "无法创建本地资料库文件"; return false; }
@@ -479,14 +484,8 @@ public:
         }
         return true;
     }
-    bool load(const std::string& path, std::string& err) {
-        if (!platform::exists(path)) return true;
-        const auto n = platform::file_size(path);
-        if (n <= 0 || n > 64 * 1024 * 1024) { err = "本地资料库大小异常，原文件保留"; return false; }
-        std::ifstream f(platform::fs::u8path(path), std::ios::binary);
-        std::string text((std::istreambuf_iterator<char>(f)), {});
-        js::Value root;
-        if (!js::parse(text, root) || root["version"].integer() != 1 || !root["playlists"].is_array()) {
+    bool decode_json(const js::Value& root, std::string& err) {
+        if (!root.is_object() || root["version"].integer() != 1 || !root["playlists"].is_array()) {
             err = "本地资料库格式损坏，原文件保留"; return false;
         }
         Library loaded;
@@ -543,6 +542,18 @@ public:
             loaded.lyric_preferences[uid] = {int(std::clamp(row["offset"].num(), -60000.0, 60000.0)), lyric_path, id};
         }
         *this = std::move(loaded); return true;
+    }
+    bool load(const std::string& path, std::string& err) {
+        if (!platform::exists(path)) return true;
+        const auto n = platform::file_size(path);
+        if (n <= 0 || n > 64 * 1024 * 1024) { err = "本地资料库大小异常，原文件保留"; return false; }
+        std::ifstream f(platform::fs::u8path(path), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), {});
+        js::Value root;
+        if (!js::parse(text, root)) {
+            err = "本地资料库格式损坏，原文件保留"; return false;
+        }
+        return decode_json(root, err);
     }
 };
 } // namespace library

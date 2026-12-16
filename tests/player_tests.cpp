@@ -1,4 +1,6 @@
 #include "../src/library.hpp"
+#include "../src/lx_subscription.hpp"
+#include "../src/webdav.hpp"
 #include "../src/login.h"
 #include "../src/audio.hpp"
 #include "../src/tag.hpp"
@@ -845,6 +847,256 @@ int main(int argc, char** argv) {
             check(unsafe != nullptr, "M3U URL fixture"); std::fputs("#EXTM3U\nhttps://example.test/music.mp3\n", unsafe); std::fclose(unsafe);
             check(library::read_m3u(m3u, error).tracks.empty() && !error.empty(), "M3U import rejects remote audio");
             platform::remove(m3u);
+        }
+        {
+            std::string normalized, sub_err;
+            check(lx::sub::normalize_url("  HTTPS://m-api.ceseet.me/script?key=abc  ", normalized, sub_err) &&
+                  normalized == "https://m-api.ceseet.me/script?key=abc",
+                  "subscription URL normalization preserves path and query");
+            check(!lx::sub::normalize_url("", normalized, sub_err), "empty subscription URL rejected");
+            check(!lx::sub::normalize_url("file:///tmp/a.js", normalized, sub_err), "non-HTTP subscription scheme rejected");
+            check(!lx::sub::normalize_url("https://example.com/a b.js", normalized, sub_err), "whitespace inside subscription URL rejected");
+            check(!lx::sub::normalize_url("https://", normalized, sub_err), "missing host rejected");
+
+            check(lx::sub::extract_disposition_filename("attachment; filename=\"fish_music.js\"") == "fish_music.js",
+                  "Content-Disposition filename extraction");
+            check(lx::sub::extract_disposition_filename("attachment; filename*=UTF-8''my%20source.js") == "my source.js",
+                  "Content-Disposition RFC 5987 filename* extraction");
+
+            const std::string sub_dir = platform::join(dir, "sub-scripts");
+            platform::make_dirs(sub_dir);
+            std::set<std::string> claimed;
+            check(lx::sub::choose_filename(sub_dir, "https://m-api.ceseet.me/script", "fish_music", "", "", claimed) == "fish_music.js",
+                  "header @name derives clean script filename");
+            check(lx::sub::choose_filename(sub_dir, "https://m-api.ceseet.me/script", "", "", "", claimed) == "m-api.ceseet.me_script.js",
+                  "extensionless /script URL falls back to host + leaf");
+            check(lx::sub::choose_filename(sub_dir, "https://example.test/s", "CON", "", "", claimed) == "sub_CON.js",
+                  "Windows reserved device name is sanitized");
+            claimed.insert(lx::Engine::canonical_file_key("fish_music.js"));
+            const std::string dedup = lx::sub::choose_filename(sub_dir, "https://m-api.ceseet.me/script", "fish_music", "", "", claimed);
+            check(dedup != "fish_music.js" && dedup.rfind("fish_music_", 0) == 0 && dedup.size() > 14,
+                  "claimed filename appends URL hash to avoid collision");
+
+            net::Response resp;
+            resp.status = 200;
+            resp.content_type = "application/javascript; charset=utf-8";
+            resp.body = "\xEF\xBB\xBF/* @name fish_music\n * @version 1.10.0 */\n(function(){})();";
+            std::string clean_body;
+            check(lx::sub::validate_script_payload(resp, clean_body, sub_err) && clean_body.rfind("/*", 0) == 0,
+                  "UTF-8 BOM stripped from valid JS payload");
+
+            net::Response html_resp;
+            html_resp.status = 200;
+            html_resp.content_type = "text/html; charset=utf-8";
+            html_resp.body = "<!doctype html><html><body>not a script</body></html>";
+            check(!lx::sub::validate_script_payload(html_resp, clean_body, sub_err), "HTML page rejected as script");
+
+            net::Response json_resp;
+            json_resp.status = 200;
+            json_resp.content_type = "application/json";
+            json_resp.body = "{\"code\":403,\"message\":\"invalid key\"}";
+            check(!lx::sub::validate_script_payload(json_resp, clean_body, sub_err) &&
+                  sub_err.find("invalid key") != std::string::npos,
+                  "JSON error payload rejected with server message");
+
+            const std::string sub_store_file = platform::join(dir, "source-subscriptions.json");
+            platform::remove(sub_store_file);
+            {
+                lx::sub::Store store(sub_store_file);
+                lx::sub::Subscription item;
+                item.id = "sub1";
+                item.url = "https://m-api.ceseet.me/script";
+                item.name = "fish_music";
+                item.version = "1.10.0";
+                item.file = "fish_music.js";
+                item.etag = "\"abc123\"";
+                item.updated_at = 1700000000;
+                item.last_status = "导入成功";
+                check(store.upsert(item, sub_err), "subscription store upsert succeeds");
+                check(store.set_auto_update_on_start(true, sub_err) && store.auto_update_on_start(),
+                      "subscription auto-update preference persists");
+            }
+            {
+                lx::sub::Store reloaded(sub_store_file);
+                lx::sub::Subscription found;
+                check(reloaded.auto_update_on_start(), "auto-update flag survives reload");
+                check(reloaded.find_by_url("https://m-api.ceseet.me/script", found) &&
+                      found.name == "fish_music" && found.version == "1.10.0" && found.etag == "\"abc123\"",
+                      "subscription metadata survives restart");
+                lx::sub::Subscription removed;
+                check(reloaded.remove_by_id("sub1", &removed, sub_err) && removed.file == "fish_music.js",
+                      "subscription removal persists");
+                check(reloaded.list().empty(), "removed subscription no longer listed");
+            }
+            {
+                const std::string sub_prefs = platform::join(dir, "sub-removed.json");
+                const std::string sub_js = platform::join(sub_dir, "fish_music.js");
+                const std::string v1 = "/*\n * @name fish_music\n * @version 1.0.0\n */\n"
+                    "const lx = globalThis.lx; lx.send('inited',{sources:{wy:{actions:['musicUrl'],qualitys:['128k']}}});"
+                    "lx.on('request',()=>Promise.resolve('https://example.invalid/v1'));";
+                const std::string v2 = "/*\n * @name fish_music\n * @version 1.10.0\n */\n"
+                    "const lx = globalThis.lx; lx.send('inited',{sources:{wy:{actions:['musicUrl'],qualitys:['128k','320k']}}});"
+                    "lx.on('request',()=>Promise.resolve('https://example.invalid/v2'));";
+                check(lx::sub::write_file_atomic(sub_js, v1, sub_err), "write v1 script");
+                lx::Engine eng(sub_prefs);
+                check(eng.load_dir(sub_dir) == 1, "initial script loaded");
+                check(eng.remove_source(sub_js, sub_err), "remove source before adopt");
+                auto s2 = std::make_shared<lx::Script>();
+                check(s2->load(sub_js, v2, sub_err) && s2->init(sub_err), "validate v2 script before adopt");
+                check(lx::sub::write_file_atomic(sub_js, v2, sub_err), "atomically replace with v2");
+                check(eng.adopt_script(std::move(s2), sub_err), "adopt_script hot-replaces and restores removed source");
+                const auto infos = eng.script_infos();
+                check(infos.size() == 1 && infos.front().version == "1.10.0", "adopted script publishes updated version");
+                std::string resolved_url;
+                check(eng.resolve("wy", "320k", "{}", resolved_url, sub_err) && resolved_url == "https://example.invalid/v2",
+                      "adopted script serves updated playback URL");
+                platform::remove(sub_js);
+                platform::remove(sub_prefs);
+            }
+            platform::remove(sub_store_file);
+            platform::remove(sub_dir);
+        }
+        {
+            // WebDAV 云同步单元测试（URL 规范化、配置持久化、同步包编解码、资料库与订阅合并）
+            std::string dav_url, dav_err;
+            check(webdav::normalize_base_url("  HTTPS://dav.jianguoyun.com/dav///?foo=1#bar  ", dav_url, dav_err) &&
+                  dav_url == "https://dav.jianguoyun.com/dav",
+                  "WebDAV base URL trims query, fragment and trailing slashes");
+            check(webdav::normalize_base_url("http://192.168.1.2:5244/dav/", dav_url, dav_err) &&
+                  dav_url == "http://192.168.1.2:5244/dav",
+                  "WebDAV LAN http URL accepted");
+            check(!webdav::normalize_base_url("", dav_url, dav_err), "empty WebDAV URL rejected");
+            check(!webdav::normalize_base_url("ftp://example.com/dav", dav_url, dav_err), "non-HTTP WebDAV URL rejected");
+
+            check(webdav::normalize_remote_dir("/aino-player/../backup/./music\\sync/") == "aino-player/backup/music/sync",
+                  "WebDAV remote dir removes dot segments and normalizes slashes");
+            check(webdav::bundle_url_of("https://dav.example.com/dav", "aino player/sync") ==
+                  "https://dav.example.com/dav/aino%20player/sync/sync-bundle.json",
+                  "WebDAV bundle URL encodes path segments");
+
+            webdav::Config hdr_cfg;
+            hdr_cfg.username = "alice";
+            hdr_cfg.password = "s3cr3t";
+            std::vector<std::string> headers;
+            check(webdav::build_headers(hdr_cfg, headers, dav_err) && headers.size() == 2 &&
+                  headers[1] == "Authorization: Basic YWxpY2U6czNjcjN0",
+                  "WebDAV Basic Auth header encoded correctly");
+            hdr_cfg.password = "bad\r\npass";
+            check(!webdav::build_headers(hdr_cfg, headers, dav_err), "WebDAV rejects CRLF in credentials");
+            hdr_cfg.password = std::string("bad\0pass", 8);
+            check(!webdav::build_headers(hdr_cfg, headers, dav_err), "WebDAV rejects NUL in credentials");
+
+            const std::string dav_cfg_file = platform::join(dir, "webdav.json");
+            platform::remove(dav_cfg_file);
+            {
+                webdav::Store store(dav_cfg_file);
+                webdav::Config cfg;
+                cfg.url = "https://dav.example.com/dav";
+                cfg.username = "alice";
+                cfg.password = "app-pass-123";
+                cfg.remote_dir = "aino-player";
+                cfg.sync_cookies = true;
+                cfg.auto_sync_on_start = true;
+                cfg.last_sync_at = 1710000000;
+                cfg.last_etag = "\"etag-1\"";
+                cfg.last_status = "双向同步完成";
+                cfg.last_ok = true;
+                check(store.save(cfg, dav_err), "WebDAV config save succeeds");
+            }
+            {
+                webdav::Store reloaded(dav_cfg_file);
+                const auto got = reloaded.get();
+                check(got.url == "https://dav.example.com/dav" && got.username == "alice" &&
+                      got.password == "app-pass-123" && got.remote_dir == "aino-player" &&
+                      got.sync_cookies && got.auto_sync_on_start && got.last_sync_at == 1710000000 &&
+                      got.last_etag == "\"etag-1\"" && got.last_status == "双向同步完成" && got.last_ok,
+                      "WebDAV config survives restart");
+            }
+            platform::remove(dav_cfg_file);
+
+            // 同步包编码/解码与合并验证
+            const auto make_track = [](const std::string& id, const std::string& title) {
+                music::Track t;
+                t.title = title;
+                t.artist = "Artist";
+                t.album = "Album";
+                t.duration_ms = 180000;
+                music::Variant v;
+                v.source = music::Source::Netease;
+                v.id = id;
+                v.title = title;
+                v.artist = "Artist";
+                v.album = "Album";
+                v.duration_ms = 180000;
+                t.variants.push_back(std::move(v));
+                return t;
+            };
+
+            library::Library local_lib, remote_lib;
+            local_lib.playlists.front().tracks.push_back(make_track("101", "Local Fav"));
+            local_lib.playlists.front().tracks.push_back(make_track("102", "Shared Fav"));
+            library::Playlist p_local;
+            p_local.key = "pl-local"; p_local.name = "Local Only"; p_local.tracks.push_back(make_track("201", "L1"));
+            local_lib.upsert(p_local);
+            library::Playlist p_conflict_local;
+            p_conflict_local.key = "pl-shared"; p_conflict_local.name = "Shared Local"; p_conflict_local.tracks.push_back(make_track("301", "Old"));
+            local_lib.upsert(p_conflict_local);
+            local_lib.lyric_preferences["uid-a"] = {150, "", "111111"};
+
+            remote_lib.playlists.front().tracks.push_back(make_track("102", "Shared Fav"));
+            remote_lib.playlists.front().tracks.push_back(make_track("103", "Remote Fav"));
+            library::Playlist p_remote;
+            p_remote.key = "pl-remote"; p_remote.name = "Remote Only"; p_remote.tracks.push_back(make_track("202", "R1"));
+            remote_lib.upsert(p_remote);
+            library::Playlist p_conflict_remote;
+            p_conflict_remote.key = "pl-shared"; p_conflict_remote.name = "Shared Remote"; p_conflict_remote.tracks.push_back(make_track("302", "New"));
+            remote_lib.upsert(p_conflict_remote);
+            remote_lib.lyric_preferences["uid-a"] = {-200, "", "222222"};
+            remote_lib.lyric_preferences["uid-b"] = {0, "/tmp/b.lrc", "333333"};
+
+            lx::sub::Subscription s_local;
+            s_local.id = "s1"; s_local.url = "https://m-api.ceseet.me/script"; s_local.name = "fish_music";
+            s_local.file = "fish_music.js"; s_local.etag = "\"local-etag\""; s_local.updated_at = 100;
+            lx::sub::Subscription s_remote_same = s_local;
+            s_remote_same.version = "2.0.0"; s_remote_same.file = "other.js"; s_remote_same.updated_at = 200;
+            lx::sub::Subscription s_remote_new;
+            s_remote_new.id = "s2"; s_remote_new.url = "https://example.test/extra.js"; s_remote_new.name = "extra";
+            s_remote_new.file = "extra.js"; s_remote_new.updated_at = 250;
+
+            std::string bundle_json;
+            check(webdav::encode_bundle(remote_lib, "{\"dark\":true,\"fg_shortcuts_enabled\":false}", true,
+                                        {s_remote_same, s_remote_new}, "1.4.0", 1710000123, bundle_json, dav_err),
+                  "WebDAV bundle encode succeeds");
+
+            webdav::SyncBundle decoded;
+            check(webdav::decode_bundle(bundle_json, decoded, dav_err) && decoded.updated_at == 1710000123 &&
+                  decoded.app_version == "1.4.0" && decoded.has_library && decoded.has_subscriptions &&
+                  decoded.sub_auto_update && decoded.subscriptions.size() == 2 &&
+                  decoded.preferences["dark"].truthy() && !decoded.preferences["fg_shortcuts_enabled"].truthy(),
+                  "WebDAV bundle decode roundtrips all sections");
+
+            const auto merged_lib = webdav::merge_libraries(local_lib, decoded.library, true);
+            check(merged_lib.playlists.front().tracks.size() == 3, "merged favorites union without duplicates");
+            bool has_local_only = false, has_remote_only = false, shared_is_remote = false;
+            for (const auto& pl : merged_lib.playlists) {
+                if (pl.key == "pl-local") has_local_only = true;
+                if (pl.key == "pl-remote") has_remote_only = true;
+                if (pl.key == "pl-shared") shared_is_remote = (pl.name == "Shared Remote");
+            }
+            check(has_local_only && has_remote_only && shared_is_remote,
+                  "merged playlists keep unique from both sides and honor prefer_remote");
+            check(merged_lib.lyric_preferences.at("uid-a").netease_id == "222222" &&
+                  merged_lib.lyric_preferences.at("uid-a").offset_ms == -200 &&
+                  merged_lib.lyric_preferences.at("uid-b").netease_id == "333333",
+                  "merged lyric preferences combine both sides");
+
+            std::vector<lx::sub::Subscription> added;
+            const auto merged_subs = webdav::merge_subscriptions({s_local}, decoded.subscriptions, true, &added);
+            check(merged_subs.size() == 2 && added.size() == 1 && added.front().url == "https://example.test/extra.js",
+                  "merged subscriptions union by URL and report newly added");
+            check(merged_subs.front().file == "fish_music.js" && merged_subs.front().etag == "\"local-etag\"" &&
+                  merged_subs.front().version == "2.0.0",
+                  "merged existing subscription preserves local file/etag while updating metadata");
         }
         platform::remove(file); platform::remove(dir);
         std::cout << "All player regression checks passed\n";

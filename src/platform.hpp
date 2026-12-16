@@ -33,7 +33,9 @@
 #include <bcrypt.h>
 #include <io.h>
 #else
+#ifndef __ANDROID__
 #include <spawn.h>
+#endif
 #include <pthread.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -247,13 +249,42 @@ inline unsigned long long ticks() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+#ifdef __ANDROID__
+namespace android_dirs {
+inline std::mutex mu;
+inline std::string config;
+inline std::string cache;
+inline std::string download;
+}
+inline void set_android_dirs(const std::string& config_path,
+                             const std::string& cache_path,
+                             const std::string& download_path) {
+    std::lock_guard<std::mutex> lock(android_dirs::mu);
+    android_dirs::config = config_path;
+    android_dirs::cache = cache_path;
+    android_dirs::download = download_path;
+    if (!config_path.empty()) make_dirs(config_path);
+    if (!cache_path.empty()) make_dirs(cache_path);
+    if (!download_path.empty()) make_dirs(download_path);
+}
+#endif
 inline std::string config_dir() {
-#ifdef _WIN32
+#ifdef __ANDROID__
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(android_dirs::mu);
+        dir = android_dirs::config;
+    }
+    if (dir.empty()) return {};
+    if (!make_dirs(dir)) return {};
+    return dir;
+#elif defined(_WIN32)
     auto root = env("APPDATA");
 #else
     auto root = env("XDG_CONFIG_HOME");
     if (root.empty()) root = join(env("HOME"), ".config");
 #endif
+#ifndef __ANDROID__
     if (root.empty()) return {};
     auto dir = join(root, "aino-player");
     if (!make_dirs(dir)) return {};
@@ -261,6 +292,7 @@ inline std::string config_dir() {
     ::chmod(dir.c_str(), 0700);
 #endif
     return dir;
+#endif
 }
 /** @brief 持有当前用户资料目录的写入权；进程退出或崩溃后由系统释放。 */
 class InstanceLock {
@@ -321,6 +353,16 @@ inline bool process_running(uint32_t pid) {
 #endif
 }
 inline std::string cache_root() {
+#ifdef __ANDROID__
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(android_dirs::mu);
+        dir = android_dirs::cache;
+    }
+    if (dir.empty()) return {};
+    if (!make_dirs(dir)) return {};
+    return dir;
+#else
     std::error_code ec;
     const auto root = fs::temp_directory_path(ec);
     if (ec) return {};
@@ -335,6 +377,7 @@ inline std::string cache_root() {
     ::chmod(base.c_str(), 0700);
 #endif
     return path_utf8(base);
+#endif
 }
 inline std::string temp_dir() {
     const auto base = cache_root();
@@ -347,12 +390,16 @@ inline std::string temp_dir() {
     return dir + "/";
 }
 inline std::string download_dir() {
-#ifdef _WIN32
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(android_dirs::mu);
+    return android_dirs::download;
+#elif defined(_WIN32)
     const auto home = env("USERPROFILE");
+    return join(join(home, "Music"), "aino player");
 #else
     const auto home = env("HOME");
-#endif
     return join(join(home, "Music"), "aino player");
+#endif
 }
 // argv 不经过 shell，中文、引号等文件名不会成为命令。
 inline int run_process(const std::vector<std::string>& args, unsigned timeout_ms = 0, const std::function<bool()>& cancelled = {}) {
@@ -405,6 +452,9 @@ inline int run_process(const std::vector<std::string>& args, unsigned timeout_ms
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     return static_cast<int>(code);
+#elif defined(__ANDROID__)
+    (void)bounded; (void)args; (void)timeout_ms; (void)cancelled;
+    return -1;
 #else
     std::vector<char*> argv;
     for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
@@ -501,6 +551,9 @@ public:
         }
         ResumeThread(info.hThread); CloseHandle(info.hThread);
         return true;
+#elif defined(__ANDROID__)
+        (void)args;
+        return false;
 #else
         int input[2]{-1,-1}, output[2]{-1,-1};
 #if defined(__linux__)
@@ -705,6 +758,9 @@ inline std::string choose_music_folder(void* owner, const std::atomic<bool>& can
     CoUninitialize();
     if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED) && !cancelled.load()) error = "无法打开或读取文件选择结果，请直接粘贴路径";
     return selected;
+#elif defined(__ANDROID__)
+    (void)owner; (void)folder; (void)cancelled; (void)error; (void)kind; (void)multi;
+    return {};
 #else
     (void)owner;
     return choose_desktop_file(folder, cancelled, error, kind, multi);
@@ -786,7 +842,7 @@ inline bool launch_installer(const std::string& path) {
     if (info.hProcess) CloseHandle(info.hProcess);
     return launched;
 }
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 // coreutils 是 Debian/Ubuntu 基础组件；只读取固定系统程序的 SHA-256 输出，不新增密码库依赖。
 inline std::string sha256_file(const std::string& path) {
     PipeProcess process;
