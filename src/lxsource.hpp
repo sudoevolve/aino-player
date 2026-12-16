@@ -1554,6 +1554,54 @@ public:
         return files.empty() ? 0 : load_files_impl(dir, std::move(files), false);
     }
 
+    // 校验已加载完成的脚本实例并原子接入引擎；用于在线链接拉取与订阅更新，避免重复 init。
+    bool adopt_script(std::shared_ptr<Script> script, std::string& error) {
+        if (!script || !script->ready()) { error = "音源脚本未完成初始化"; return false; }
+        if (!read_preferences()) { error = preferences_error(); return false; }
+        const auto key = file_key(script->path());
+        const auto name = std::filesystem::u8path(script->path()).filename().u8string();
+        if (key.empty() || !script_file(std::filesystem::u8path(name))) { error = "无效的音源脚本文件名"; return false; }
+        {
+            std::lock_guard<std::mutex> state(state_io_);
+            std::set<std::string> next;
+            { std::lock_guard<std::mutex> lock(mu_); next = removed_; }
+            if (next.erase(key)) {
+                if (!save_preferences(next)) { error = preferences_error(); return false; }
+                std::lock_guard<std::mutex> lock(mu_);
+                removed_ = std::move(next);
+            }
+        }
+        std::vector<std::shared_ptr<Script>> retired;
+        {
+            std::lock_guard<std::mutex> loading(load_mu_);
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto it = list_.begin(); it != list_.end();) {
+                if (file_key((*it)->path()) == key) {
+                    (*it)->retire();
+                    retired.push_back(std::move(*it));
+                    it = list_.erase(it);
+                } else ++it;
+            }
+            list_.push_back(std::move(script));
+            std::sort(list_.begin(), list_.end(), [](const auto& a, const auto& b) {
+                return a->info().file < b->info().file;
+            });
+            failed_.erase(std::remove_if(failed_.begin(), failed_.end(), [&](const auto& f) {
+                return file_key(f.first) == key;
+            }), failed_.end());
+            runtime_errors_.erase(key);
+            health_.erase(key);
+            timings_.erase(key);
+            platform_retry_at_.erase(key);
+            for (auto it = song_failures_.begin(); it != song_failures_.end();) {
+                if (it->second.file == key) it = song_failures_.erase(it); else ++it;
+            }
+            ++revision_;
+            ++routing_revision_;
+        }
+        return true;
+    }
+
     // 只移除应用里的登记。持久化成功后立刻摘下，绝不删除 JS 或等待全目录初始化。
     bool remove_source(const std::string& file, std::string& error) {
         if (!read_preferences()) { error = preferences_error(); return false; }
@@ -2064,6 +2112,25 @@ public:
         for (const auto& s : list_) out.push_back({s->info().name, s->info().file});
         return out;
     }
+
+    std::vector<Info> script_infos() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<Info> out;
+        out.reserve(list_.size());
+        for (const auto& s : list_) out.push_back(s->info());
+        return out;
+    }
+
+    std::string script_fingerprint(const std::string& file) const {
+        const auto key = file_key(file);
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& s : list_) {
+            if (!s->retired() && file_key(s->path()) == key) return s->info().fingerprint;
+        }
+        return {};
+    }
+
+    static std::string canonical_file_key(const std::string& file) { return file_key(file); }
 
     std::vector<std::pair<std::string, std::string>> failures() const {
         std::lock_guard<std::mutex> lock(mu_);

@@ -1129,8 +1129,11 @@ int main(int argc, char** argv) {
             check(model.ui.quick_cursor == 0 && model.ui.quick_scroll_to_top, "reopening the same quick query starts with a visible first result");
         }
         model.ui.shortcuts.enabled = false; model.ui.shortcuts.keys = {{8, 9, 10, 14}}; model.ui.shortcuts.modifiers = {{1, 2, 3, 0}};
-        check(config::save(model.ui), "custom global shortcuts save"); UiState shortcut_reload; config::load(shortcut_reload);
+        model.ui.fg_shortcuts.enabled = true; model.ui.fg_shortcuts.keys = {{8, 13, 12, 1, 2, 3, 4, 6}}; model.ui.fg_shortcuts.modifiers = {{0, 1, 1, 2, 2, 0, 0, 1}};
+        check(config::save(model.ui), "custom global and foreground shortcuts save"); UiState shortcut_reload; config::load(shortcut_reload);
         check(shortcut_reload.shortcuts == model.ui.shortcuts && platform::shortcut_label(shortcut_reload.shortcuts, 0) == "Ctrl+Shift+F7", "global shortcut configuration roundtrips");
+        check(shortcut_reload.fg_shortcuts == model.ui.fg_shortcuts && fg_shortcut_label(shortcut_reload.fg_shortcuts, 0) == "P" && fg_shortcut_label(shortcut_reload.fg_shortcuts, 7) == "Ctrl+K", "foreground shortcut configuration roundtrips");
+        check(fg_shortcut_label(ForegroundShortcutSettings{}, 0) == "Space" && fg_shortcut_label(ForegroundShortcutSettings{}, 7) == "Ctrl+S", "default foreground shortcuts match Space and Ctrl+S");
         clear_data(ClearAction::Queue);
         tick();
         check(model.playback.tracks.empty() && model.playback.results.size() == 1, "clear queue preserves independent search results");
