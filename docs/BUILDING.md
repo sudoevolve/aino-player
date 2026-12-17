@@ -50,7 +50,7 @@ python tools/build_installer.py --exe build/Release/aino_player.exe --output bui
 
 `AINO_PLAYER_PCH=ON` 默认缓存 aino 公共声明，可用 `-DAINO_PLAYER_PCH=OFF` 禁用；业务单元跳过该 PCH。aino 0.5.4 的公共实现不再全部为 inline，因此 PCH 不定义 `AINO_IMPLEMENTATION`，由 `main.cpp` 提供唯一实现，避免 PCH 对象与主程序重复定义。实现部分仍需随主单元编译，不能沿用旧版 PCH 的性能预期。
 
-内置 UI 库使用 aino `0.5.6`，播放器扩展包括 RGBA 封面绘制、剪贴板写入、菜单选中／禁用及箭头控制、窗口激活和关闭回调。菜单保留新版滚动与键盘导航，并跳过禁用项及分隔线。兼容接口适配不修改导入版本的输入法实现；Windows 原生 IME、候选定位和文字提交仍需实机确认，编译或模拟输入不能代替确认。
+内置 UI 库使用 aino `0.5.7`，播放器扩展包括 RGBA 封面绘制、剪贴板写入、菜单选中／禁用及箭头控制、窗口激活和关闭回调。菜单保留新版滚动与键盘导航，并跳过禁用项及分隔线。兼容接口适配不修改导入版本的输入法实现；Windows 原生 IME、候选定位和文字提交仍需实机确认，编译或模拟输入不能代替确认。
 
 Windows 消息泵另有播放器修补：`Window::poll` 在原生消息派发后再次消费 wake 请求，保证托盘／媒体回调提交的业务事件在本轮可触发帧回调，不修改输入法分支。
 
