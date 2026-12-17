@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(aino_player VERSION 0.5.7 LANGUAGES CXX C)
+project(aino_player VERSION 0.5.8 LANGUAGES CXX C)
 set(aino_wayland_default OFF)
 if(UNIX AND NOT APPLE)
   set(aino_wayland_default ON)
