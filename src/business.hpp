@@ -14,6 +14,8 @@
 #include "qqapi.hpp"
 #include "radio.hpp"
 #include "sources.hpp"
+#include "lx_subscription.hpp"
+#include "webdav.hpp"
 #include "tag.hpp"
 #include "../assets/aino_icon.hpp"
 #include <algorithm>
@@ -228,6 +230,37 @@ struct Snapshot : PlaybackState {
     long long buffered_ms = 0;
 };
 
+struct ForegroundShortcutSettings {
+    bool enabled = true;
+    // 0 播放/暂停, 1 上一首, 2 下一首, 3 音量+, 4 音量-, 5 快退 5 秒, 6 快进 5 秒, 7 快速搜索
+    std::array<int, 8> keys{{0, 3, 4, 1, 2, 3, 4, 5}};
+    std::array<int, 8> modifiers{{0, 1, 1, 0, 0, 0, 0, 1}};
+    bool operator==(const ForegroundShortcutSettings& o) const {
+        return enabled == o.enabled && keys == o.keys && modifiers == o.modifiers;
+    }
+};
+inline const std::vector<std::string>& fg_shortcut_keys() {
+    static const std::vector<std::string> names{
+        "Space", "Up", "Down", "Left", "Right",
+        "S", "K", "F", "P", "L", "J", "M", "N", "B",
+        "F2", "F3", "F4", "F6", "F7", "F8", "F9", "停用"
+    };
+    return names;
+}
+inline const std::vector<std::string>& fg_shortcut_modifiers() {
+    static const std::vector<std::string> names{"无", "Ctrl", "Alt", "Shift", "Ctrl+Shift"};
+    return names;
+}
+inline std::string fg_shortcut_label(const ForegroundShortcutSettings& s, int i) {
+    if (i < 0 || i >= int(s.keys.size())) return "停用";
+    const auto& keys = fg_shortcut_keys();
+    const auto& mods = fg_shortcut_modifiers();
+    const int k = std::clamp(s.keys[size_t(i)], 0, int(keys.size()) - 1);
+    if (k == int(keys.size()) - 1) return "停用";
+    const int m = std::clamp(s.modifiers[size_t(i)], 0, int(mods.size()) - 1);
+    return m == 0 ? keys[size_t(k)] : mods[size_t(m)] + "+" + keys[size_t(k)];
+}
+
 struct QuickResult { music::Track track; std::string playlist_key; int kind = 0; std::string title, detail; };
 struct UiState {
     std::string query = "周杰伦";
@@ -243,6 +276,7 @@ struct UiState {
     int quick_cursor = 0;
     bool quick_scroll_to_top = true;
     platform::ShortcutSettings shortcuts;
+    ForegroundShortcutSettings fg_shortcuts;
     std::string shortcut_error;
     std::string shortcut_status;
     std::string quick_query, download_playlist_key;
@@ -302,6 +336,9 @@ struct UiState {
     int pl_site = 2;
     int sources_tab = 0;   // 音源页：0 = 第三方音源，1 = 自带接口
     bool sources_show_failed = false;  // 是否展开"没能加载"的脚本
+    bool source_sub_open = false;      // 链接导入与订阅管理弹窗
+    bool source_sub_save = true;       // 导入链接时默认保存为订阅
+    std::string source_sub_url;
     std::string playlist_link;
     std::string local_name;
     std::string local_folder;
@@ -329,6 +366,9 @@ struct UiState {
     bool sleep_after_track = false;
     // 下载
     std::string download_dir;    // 空 = 用默认 %USERPROFILE%\Music\aino player
+    webdav::Config webdav;
+    bool webdav_show_password = false;
+    bool webdav_dirty = false;
     // 提示条：底栏不再放长错误文本，一次性消息统一走 toast
     std::string toast;
     unsigned long long toast_undo_id = 0;
@@ -578,14 +618,16 @@ std::string default_download_dir();
 } // namespace player
 
 namespace player {
-enum class LxTask { None, Import, Fetch, Reload };
+enum class LxTask { None, Import, Fetch, Reload, Subscribe };
 struct LxSourceView {
     struct Platform { std::string name, status, detail; int state = 0; }; // 0 未测，1 检测，2 可用，3 失败，4 不支持，5 未完成，6 冷却。
     std::array<Platform, 5> platforms;
     std::string name, version, error, file;   // file 是磁盘上的完整路径，删除时用它
+    std::string subscription_id, subscription_url, subscription_status;
     bool ok = false;
     bool removed = false;
     bool fixed = false;
+    bool subscribed = false;
     int health_rank = 1;
     int latency_ms = 300001;
     int selection_position = 100000;
@@ -595,6 +637,19 @@ LxTask source_task();
 const std::string& source_fetch_progress();
 const std::string& source_fetch_summary();
 const std::vector<LxSourceView>& lx_source_status();
+const std::vector<lx::sub::Subscription>& lx_source_subscriptions();
+bool lx_subscriptions_auto_update();
+void lx_set_subscriptions_auto_update(bool enabled);
+void lx_import_source_url(const std::string& url, bool subscribe);
+void lx_update_subscription(const std::string& id);
+void lx_update_all_subscriptions(bool silent_if_empty = false);
+void lx_remove_subscription(const std::string& id);
+bool webdav_busy();
+const std::string& webdav_progress();
+void webdav_test_connection();
+void webdav_upload();
+void webdav_download();
+void webdav_sync(bool quiet = false);
 music::Source source_order_platform();
 bool lx_sources_loading();
 void lx_import_source();
@@ -666,6 +721,11 @@ void load(UiState& state) {
         for (int i = 0; i < 4; ++i) {
             v = read_line_value(line, ("shortcut_key_" + std::to_string(i)).c_str()); if (!v.empty()) state.shortcuts.keys[size_t(i)] = config_integer(v, state.shortcuts.keys[size_t(i)], 0, 14);
             v = read_line_value(line, ("shortcut_mod_" + std::to_string(i)).c_str()); if (!v.empty()) state.shortcuts.modifiers[size_t(i)] = config_integer(v, state.shortcuts.modifiers[size_t(i)], 0, 3);
+        }
+        v = read_line_value(line, "fg_shortcuts_enabled"); if (!v.empty()) state.fg_shortcuts.enabled = v != "0";
+        for (int i = 0; i < 8; ++i) {
+            v = read_line_value(line, ("fg_shortcut_key_" + std::to_string(i)).c_str()); if (!v.empty()) state.fg_shortcuts.keys[size_t(i)] = config_integer(v, state.fg_shortcuts.keys[size_t(i)], 0, 21);
+            v = read_line_value(line, ("fg_shortcut_mod_" + std::to_string(i)).c_str()); if (!v.empty()) state.fg_shortcuts.modifiers[size_t(i)] = config_integer(v, state.fg_shortcuts.modifiers[size_t(i)], 0, 4);
         }
         v = read_line_value(line, "volume");
         if (!v.empty()) { double value = 0; if (js::finite_number(v, value)) state.volume = config_volume(value); }
@@ -789,6 +849,8 @@ bool save(UiState& state) {
     std::fprintf(f, "volume=%d\n", int(state.volume));
     std::fprintf(f, "shortcuts_enabled=%d\n", state.shortcuts.enabled);
     for (int i = 0; i < 4; ++i) std::fprintf(f, "shortcut_key_%d=%d\nshortcut_mod_%d=%d\n", i, state.shortcuts.keys[size_t(i)], i, state.shortcuts.modifiers[size_t(i)]);
+    std::fprintf(f, "fg_shortcuts_enabled=%d\n", state.fg_shortcuts.enabled);
+    for (int i = 0; i < 8; ++i) std::fprintf(f, "fg_shortcut_key_%d=%d\nfg_shortcut_mod_%d=%d\n", i, state.fg_shortcuts.keys[size_t(i)], i, state.fg_shortcuts.modifiers[size_t(i)]);
     std::fprintf(f, "normalize_volume=%d\ngapless=%d\n", state.normalize_volume, state.gapless);
     std::fprintf(f, "eq_enabled=%d\neq_preamp=%d\n", state.equalizer.enabled, state.equalizer.preamp_db);
     for (size_t i = 0; i < state.equalizer.gains_db.size(); ++i) std::fprintf(f, "eq_band_%zu=%d\n", i, state.equalizer.gains_db[i]);
@@ -1041,29 +1103,53 @@ static unsigned g_library_epoch = 0;
 static std::string g_backup_preferences;
 static std::atomic<bool> g_auto_backup{true};
 static std::string library_path() { return platform::join(platform::config_dir(), "library.json"); }
-static std::string portable_preferences() {
+static std::string portable_preferences(bool include_cookies = false) {
     std::string json = "{\"volume\":" + std::to_string(int(g_ui.volume)) + ",\"quality\":" + std::to_string(g_ui.settings.quality) +
         ",\"mode\":" + std::to_string(int(g_ui.play_mode)) + ",\"dark\":" + (g_ui.dark ? "true" : "false");
     for (const auto& flag : {std::make_pair("gapless", g_ui.gapless), {"normalize", g_ui.normalize_volume},
         {"prefer_downloaded", g_ui.prefer_downloaded}, {"smooth_playback", g_ui.smooth_playback},
         {"sleep_fade", g_ui.sleep_fade}, {"pause_on_disconnect", g_ui.pause_on_disconnect},
         {"pause_on_suspend", g_ui.pause_on_suspend}, {"resume_after_suspend", g_ui.resume_after_suspend},
-        {"source_smart_switch", g_ui.settings.source_smart_switch}}) json += "," + library::quote(flag.first) + ":" + (flag.second ? "true" : "false");
+        {"source_smart_switch", g_ui.settings.source_smart_switch},
+        {"watch_folders", g_ui.watch_folders},
+        {"embed_cover", g_ui.settings.embed_cover}, {"embed_lyrics", g_ui.settings.embed_lyrics},
+        {"lane_enable_0", g_ui.settings.lane_enable[0]}, {"lane_enable_1", g_ui.settings.lane_enable[1]},
+        {"shortcuts_enabled", g_ui.shortcuts.enabled}, {"fg_shortcuts_enabled", g_ui.fg_shortcuts.enabled}})
+        json += "," + library::quote(flag.first) + ":" + (flag.second ? "true" : "false");
     for (const auto& flag : {std::make_pair("tray_enabled", g_ui.tray_enabled), {"auto_backup", g_ui.auto_backup},
         {"overlay_enabled", g_ui.lyric_overlay.enabled}, {"overlay_double", g_ui.lyric_overlay.double_line},
         {"overlay_translation", g_ui.lyric_overlay.translation}, {"overlay_topmost", g_ui.lyric_overlay.topmost},
         {"overlay_karaoke", g_ui.lyric_overlay.karaoke}, {"overlay_locked", g_ui.lyric_overlay.locked}})
         json += "," + library::quote(flag.first) + ":" + (flag.second ? "true" : "false");
     const auto& overlay = g_ui.lyric_overlay;
-    for (const auto& number : {std::make_pair("close_behavior", g_ui.close_behavior), {"ui_font_percent", g_ui.ui_font_percent}, {"overlay_font", overlay.font_size},
-        {"overlay_width", overlay.width}, {"overlay_opacity", overlay.opacity}, {"overlay_background", overlay.background}})
+    for (const auto& number : {std::make_pair("close_behavior", g_ui.close_behavior), {"ui_font_percent", g_ui.ui_font_percent},
+        {"src_mask", int(g_ui.src_mask)}, {"lane_pref", g_ui.settings.lane_pref},
+        {"overlay_font", overlay.font_size}, {"overlay_width", overlay.width},
+        {"overlay_opacity", overlay.opacity}, {"overlay_background", overlay.background},
+        {"overlay_placement", overlay.placement}, {"overlay_offset", overlay.panel_offset},
+        {"overlay_x", overlay.x}, {"overlay_y", overlay.y}})
         json += "," + library::quote(number.first) + ":" + std::to_string(number.second);
     json += ",\"overlay_sung\":" + std::to_string(overlay.sung_color) + ",\"overlay_unsung\":" + std::to_string(overlay.unsung_color) + ",\"overlay_bg_color\":" + std::to_string(overlay.background_color);
-    json += ",\"eq_enabled\":" + std::string(g_ui.equalizer.enabled ? "true" : "false") + ",\"eq_preamp\":" + std::to_string(g_ui.equalizer.preamp_db) + ",\"eq\":[";
+    json += ",\"shortcuts_keys\":[";
+    for (size_t i = 0; i < g_ui.shortcuts.keys.size(); ++i) { if (i) json += ','; json += std::to_string(g_ui.shortcuts.keys[i]); }
+    json += "],\"shortcuts_modifiers\":[";
+    for (size_t i = 0; i < g_ui.shortcuts.modifiers.size(); ++i) { if (i) json += ','; json += std::to_string(g_ui.shortcuts.modifiers[i]); }
+    json += "],\"fg_shortcuts_keys\":[";
+    for (size_t i = 0; i < g_ui.fg_shortcuts.keys.size(); ++i) { if (i) json += ','; json += std::to_string(g_ui.fg_shortcuts.keys[i]); }
+    json += "],\"fg_shortcuts_modifiers\":[";
+    for (size_t i = 0; i < g_ui.fg_shortcuts.modifiers.size(); ++i) { if (i) json += ','; json += std::to_string(g_ui.fg_shortcuts.modifiers[i]); }
+    json += "],\"eq_enabled\":" + std::string(g_ui.equalizer.enabled ? "true" : "false") + ",\"eq_preamp\":" + std::to_string(g_ui.equalizer.preamp_db) + ",\"eq\":[";
     for (size_t i = 0; i < g_ui.equalizer.gains_db.size(); ++i) { if (i) json += ','; json += std::to_string(g_ui.equalizer.gains_db[i]); }
     json += "],\"sources\":["; bool first = true;
     for (const auto& file : lx::Engine::instance().manual_order()) { if (!first) json += ','; first = false; json += library::quote(file); }
-    return json + "]}";
+    json += "]";
+    if (include_cookies) {
+        json += ",\"netease_cookie\":" + library::quote(g_ui.settings.netease_cookie) +
+                ",\"qq_cookie\":" + library::quote(g_ui.settings.qq_cookie) +
+                ",\"netease_uid\":" + library::quote(g_ui.ne_uid) +
+                ",\"qq_uin\":" + library::quote(g_ui.qq_uin);
+    }
+    return json + "}";
 }
 static void backup_library(const library::Library& data, const std::string& preferences, bool force = false) {
     static unsigned long long saved_at = 0;
@@ -2992,13 +3078,17 @@ music::Source source_order_platform() {
 const std::vector<LxSourceView>& lx_source_status() {
     static std::vector<LxSourceView> cached;
     static unsigned cached_revision = ~0u;
+    static unsigned cached_sub_revision = ~0u;
     static int cached_platform = -1, cached_quality = -1;
     static bool cached_smart = true;
     static unsigned long long cached_until = 0;
     const auto revision = lx::Engine::instance().revision();
+    const auto sub_revision = lx::sub::Store::instance().revision();
     const auto platform = source_order_platform();
     const auto now = platform::ticks();
-    if (revision == cached_revision && cached_platform == int(platform) && cached_quality == g_ui.settings.quality && cached_smart == g_ui.settings.source_smart_switch && now < cached_until) return cached;
+    if (revision == cached_revision && sub_revision == cached_sub_revision &&
+        cached_platform == int(platform) && cached_quality == g_ui.settings.quality &&
+        cached_smart == g_ui.settings.source_smart_switch && now < cached_until) return cached;
     cached_smart = g_ui.settings.source_smart_switch;
     cached_platform = int(platform); cached_quality = g_ui.settings.quality; cached_until = now + 60000;
     const auto order = lx::Engine::instance().selection_order(music::lx_platform_key(platform), g_ui.settings.quality);
@@ -3007,19 +3097,25 @@ const std::vector<LxSourceView>& lx_source_status() {
     const auto errors = lx::Engine::instance().runtime_errors();
     const auto checks = lx::Engine::instance().health();
     const auto timings = lx::Engine::instance().timings();
+    const auto subs_by_file = lx::sub::Store::instance().by_file_key();
     const std::array<music::Source, 5> platforms{music::Source::Netease, music::Source::QQ, music::Source::Kuwo, music::Source::Kugou, music::Source::Migu};
     std::array<std::vector<lx::Engine::Selection>, 5> platform_orders;
     for (size_t i = 0; i < platforms.size(); ++i) {
         platform_orders[i] = lx::Engine::instance().selection_order(music::lx_platform_key(platforms[i]), g_ui.settings.quality);
         if (std::any_of(platform_orders[i].begin(), platform_orders[i].end(), [](const auto& item) { return item.availability == 2 || item.availability == 4; })) cached_until = now + 1000;
     }
-    for (const auto& e : lx::Engine::instance().entries()) {
+    for (const auto& info : lx::Engine::instance().script_infos()) {
         LxSourceView v;
-        v.name = e.first; v.file = e.second; v.ok = true;
-        auto key = platform::fs::u8path(e.second).filename().u8string();
-#ifdef _WIN32
-        key = music::text::lower_ascii(key);
-#endif
+        v.name = info.name; v.version = info.version; v.file = info.file; v.ok = true;
+        const auto key = lx::Engine::canonical_file_key(info.file);
+        const auto sub_it = subs_by_file.find(key);
+        if (sub_it != subs_by_file.end()) {
+            v.subscribed = true;
+            v.subscription_id = sub_it->second.id;
+            v.subscription_url = sub_it->second.url;
+            v.subscription_status = sub_it->second.last_status;
+            if (v.version.empty()) v.version = sub_it->second.version;
+        }
         const auto error = errors.find(key);
         if (error != errors.end()) {
             for (const auto& item : error->second) {
@@ -3131,9 +3227,16 @@ const std::vector<LxSourceView>& lx_source_status() {
     }
     for (const auto& file : lx::Engine::instance().removed_files()) {
         LxSourceView v; v.name = file; v.file = platform::join(dir, file); v.removed = true;
+        const auto sub_it = subs_by_file.find(lx::Engine::canonical_file_key(file));
+        if (sub_it != subs_by_file.end()) {
+            v.subscribed = true;
+            v.subscription_id = sub_it->second.id;
+            v.subscription_url = sub_it->second.url;
+            v.subscription_status = sub_it->second.last_status;
+        }
         v.error = "已从应用移除 · 源文件保留"; out.push_back(std::move(v));
     }
-    cached = std::move(out); cached_revision = revision;
+    cached = std::move(out); cached_revision = revision; cached_sub_revision = sub_revision;
     return cached;
 }
 
@@ -3358,6 +3461,196 @@ void lx_import_source() {
             if (copied > 1 || names.size() < 40) msg += "（" + names + "）";
             msg += "，其中可用 " + std::to_string(n) + " 个";
             toast(msg, 6000);
+        });
+    });
+}
+
+const std::vector<lx::sub::Subscription>& lx_source_subscriptions() {
+    static std::vector<lx::sub::Subscription> cached;
+    static unsigned cached_revision = ~0u;
+    auto& store = lx::sub::Store::instance();
+    store.load();
+    const unsigned revision = store.revision();
+    if (revision != cached_revision) {
+        cached = store.list();
+        cached_revision = revision;
+    }
+    return cached;
+}
+
+bool lx_subscriptions_auto_update() {
+    return lx::sub::Store::instance().auto_update_on_start();
+}
+
+void lx_set_subscriptions_auto_update(bool enabled) {
+    std::string error;
+    if (!lx::sub::Store::instance().set_auto_update_on_start(enabled, error)) {
+        toast(error.empty() ? "保存订阅设置失败" : error, 6000);
+        return;
+    }
+    request_frame();
+}
+
+static void lx_run_subscriptions_batch(bool silent_if_empty, bool startup_mode) {
+    auto& store = lx::sub::Store::instance();
+    if (!store.load()) {
+        const auto err = store.store_error();
+        if (!startup_mode && !err.empty()) post_ui([err] { toast(err, 6000); });
+        return;
+    }
+    const auto list = store.list();
+    if (list.empty()) {
+        if (!silent_if_empty) post_ui([] { toast("暂无已订阅音源，请先通过链接添加订阅"); });
+        return;
+    }
+    const auto dir = lx::default_dir();
+    if (dir.empty()) {
+        if (!startup_mode) post_ui([] { toast("无法访问用户音源目录", 6000); });
+        return;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + std::chrono::seconds(45);
+    const size_t total = list.size();
+    std::atomic<size_t> next{0};
+    std::mutex result_mutex;
+    size_t completed = 0;
+    int updated = 0, unchanged = 0, failed = 0;
+    std::string failed_names;
+
+    if (!startup_mode) {
+        post_ui([total] { g_lx_fetch_progress = "正在更新订阅 0/" + std::to_string(total) + "…"; });
+    }
+
+    auto worker = [&] {
+        net::CancelScope budget([&] {
+            return g_shutdown.load() || std::chrono::steady_clock::now() >= deadline;
+        });
+        for (;;) {
+            const size_t idx = next.fetch_add(1);
+            if (idx >= total || g_shutdown.load()) return;
+            const auto& sub = list[idx];
+            lx::sub::SyncOutcome outcome;
+            try {
+                outcome = lx::sub::pull_and_install(sub.url, true, dir, lx::Engine::instance(), store, &sub);
+            } catch (const std::exception& e) {
+                outcome.kind = lx::sub::SyncOutcome::Kind::Failed;
+                outcome.error = e.what();
+            } catch (...) {
+                outcome.kind = lx::sub::SyncOutcome::Kind::Failed;
+                outcome.error = "更新异常";
+            }
+            std::lock_guard<std::mutex> lock(result_mutex);
+            ++completed;
+            if (outcome.kind == lx::sub::SyncOutcome::Kind::Updated || outcome.kind == lx::sub::SyncOutcome::Kind::Imported) {
+                ++updated;
+            } else if (outcome.kind == lx::sub::SyncOutcome::Kind::Unchanged) {
+                ++unchanged;
+            } else {
+                ++failed;
+                if (failed_names.size() < 120) {
+                    failed_names += (failed_names.empty() ? "" : " ") + (sub.name.empty() ? sub.file : sub.name);
+                }
+            }
+            if (!startup_mode) {
+                const std::string progress = "正在更新订阅 " + std::to_string(completed) + "/" + std::to_string(total) +
+                    " · 更新 " + std::to_string(updated) + " · 最新 " + std::to_string(unchanged) +
+                    " · 失败 " + std::to_string(failed);
+                post_ui([progress] { g_lx_fetch_progress = progress; });
+            }
+        }
+    };
+
+    {
+        background::ThreadGroup pool;
+        const size_t threads = std::min<size_t>(3, total);
+        for (size_t i = 0; i < threads; ++i) pool.emplace_back(worker);
+        pool.join();
+    }
+    if (g_shutdown.load()) return;
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+    post_ui([updated, unchanged, failed, failed_names, seconds, startup_mode] {
+        if (!startup_mode) g_lx_fetch_progress.clear();
+        std::string summary = "订阅更新：更新 " + std::to_string(updated) + " · 最新 " + std::to_string(unchanged);
+        if (failed) summary += " · 失败 " + std::to_string(failed) + "（" + failed_names + "），已保留原脚本";
+        summary += " · " + std::to_string(seconds) + " 秒";
+        g_lx_fetch_summary = summary;
+        if (!startup_mode || updated > 0 || failed > 0) toast(summary, 7000);
+    });
+}
+
+void lx_import_source_url(const std::string& raw_url, bool subscribe) {
+    std::string normalized, norm_err;
+    if (!lx::sub::normalize_url(raw_url, normalized, norm_err)) {
+        toast(norm_err, 5000);
+        return;
+    }
+    lx_source_task(LxTask::Subscribe, [normalized, raw_url, subscribe] {
+        post_ui([normalized] { g_lx_fetch_progress = "正在从链接拉取音源源码：" + normalized; });
+        const auto dir = lx::default_dir();
+        net::CancelScope budget([] { return g_shutdown.load(); });
+        const auto outcome = lx::sub::pull_and_install(
+            normalized, subscribe, dir, lx::Engine::instance(), lx::sub::Store::instance());
+        if (g_shutdown.load()) return;
+        post_ui([outcome, raw_url] {
+            g_lx_fetch_progress.clear();
+            if (outcome.kind == lx::sub::SyncOutcome::Kind::Failed) {
+                g_lx_fetch_summary = "链接导入失败：" + outcome.error;
+                toast(g_lx_fetch_summary, 7000);
+                return;
+            }
+            if (g_ui.source_sub_url == raw_url) g_ui.source_sub_url.clear();
+            g_lx_fetch_summary = outcome.message;
+            toast(outcome.message, 6000);
+        });
+    });
+}
+
+void lx_update_subscription(const std::string& id) {
+    lx::sub::Subscription target;
+    if (!lx::sub::Store::instance().find_by_id(id, target)) {
+        toast("未找到该订阅记录");
+        return;
+    }
+    lx_source_task(LxTask::Subscribe, [target] {
+        const std::string label = target.name.empty() ? target.file : target.name;
+        post_ui([label] { g_lx_fetch_progress = "正在更新订阅：" + label + "…"; });
+        const auto dir = lx::default_dir();
+        net::CancelScope budget([] { return g_shutdown.load(); });
+        const auto outcome = lx::sub::pull_and_install(
+            target.url, true, dir, lx::Engine::instance(), lx::sub::Store::instance(), &target);
+        if (g_shutdown.load()) return;
+        post_ui([outcome, label] {
+            g_lx_fetch_progress.clear();
+            if (outcome.kind == lx::sub::SyncOutcome::Kind::Failed) {
+                g_lx_fetch_summary = "更新订阅失败（" + label + "）：" + outcome.error;
+                toast(g_lx_fetch_summary, 7000);
+                return;
+            }
+            g_lx_fetch_summary = outcome.message;
+            toast(outcome.message, 6000);
+        });
+    });
+}
+
+void lx_update_all_subscriptions(bool silent_if_empty) {
+    if (lx_source_subscriptions().empty()) {
+        if (!silent_if_empty) toast("暂无已订阅音源，请先通过链接添加订阅");
+        return;
+    }
+    lx_source_task(LxTask::Subscribe, [silent_if_empty] {
+        lx_run_subscriptions_batch(silent_if_empty, false);
+    });
+}
+
+void lx_remove_subscription(const std::string& id) {
+    run_task([id] {
+        lx::sub::Subscription removed;
+        std::string error;
+        const bool ok = lx::sub::Store::instance().remove_by_id(id, &removed, error);
+        post_ui([ok, removed, error] {
+            if (!ok) { toast(error.empty() ? "取消订阅失败" : error, 5000); return; }
+            const std::string label = removed.name.empty() ? removed.file : removed.name;
+            toast("已取消订阅 " + label + "（本地脚本保留，如需停用请在音源列表移除）", 6000);
         });
     });
 }
@@ -4695,12 +4988,16 @@ void library_export(bool playlist_only, bool overwrite) {
 static std::shared_ptr<library::Library> g_restore_library;
 static js::Value g_restore_preferences;
 static unsigned g_restore_epoch = 0;
-static void restore_preferences(const js::Value& prefs, bool settings, bool eq, bool sources) {
+static void restore_preferences(const js::Value& prefs, bool settings, bool eq, bool sources, bool include_cookies = false) {
     if (!prefs.is_object()) return;
     if (settings) {
         const auto flag = [&](const char* key, bool& target) { if (prefs[key].type == js::Type::Bool) target = prefs[key].boolean; };
         flag("dark", g_ui.dark); flag("gapless", g_ui.gapless); flag("normalize", g_ui.normalize_volume);
         flag("tray_enabled", g_ui.tray_enabled); flag("auto_backup", g_ui.auto_backup);
+        flag("watch_folders", g_ui.watch_folders);
+        flag("embed_cover", g_ui.settings.embed_cover); flag("embed_lyrics", g_ui.settings.embed_lyrics);
+        flag("lane_enable_0", g_ui.settings.lane_enable[0]); flag("lane_enable_1", g_ui.settings.lane_enable[1]);
+        if (!g_ui.settings.lane_enable[0] && !g_ui.settings.lane_enable[1]) g_ui.settings.lane_enable[1] = true;
         flag("overlay_enabled", g_ui.lyric_overlay.enabled); flag("overlay_double", g_ui.lyric_overlay.double_line);
         flag("overlay_translation", g_ui.lyric_overlay.translation); flag("overlay_topmost", g_ui.lyric_overlay.topmost);
         flag("overlay_karaoke", g_ui.lyric_overlay.karaoke); flag("overlay_locked", g_ui.lyric_overlay.locked);
@@ -4708,14 +5005,49 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
             if (prefs[key].type == js::Type::Number && std::isfinite(prefs[key].number)) target = int(std::clamp(prefs[key].number, double(low), double(high)));
         };
         number("close_behavior", g_ui.close_behavior, 0, 2);
+        number("lane_pref", g_ui.settings.lane_pref, 0, 1);
         number("ui_font_percent", g_ui.ui_font_percent, 100, 130);
         g_ui.ui_font_percent = g_ui.ui_font_percent >= 123 ? 130 : g_ui.ui_font_percent >= 108 ? 115 : 100;
+        if (prefs["src_mask"].type == js::Type::Number && std::isfinite(prefs["src_mask"].number)) {
+            uint32_t allowed = 0;
+            for (music::Source src : music::kPlatforms) allowed |= 1u << int(src);
+            const uint32_t mask = uint32_t(std::clamp(prefs["src_mask"].number, 0.0, double(allowed))) & allowed;
+            if (mask) g_ui.src_mask = mask;
+        }
         auto& overlay = g_ui.lyric_overlay;
         number("overlay_font", overlay.font_size, 14, 64); number("overlay_width", overlay.width, 280, 1600);
         number("overlay_opacity", overlay.opacity, 20, 100); number("overlay_background", overlay.background, 0, 100);
+        number("overlay_placement", overlay.placement, 0, 1); number("overlay_offset", overlay.panel_offset, -500, 500);
+        number("overlay_x", overlay.x, -32000, 32000); number("overlay_y", overlay.y, -32000, 32000);
         const auto color = [&](const char* key, uint32_t& target) { if (prefs[key].type == js::Type::Number && std::isfinite(prefs[key].number)) target = uint32_t(std::clamp(prefs[key].number, 0.0, 16777215.0)); };
         color("overlay_sung", overlay.sung_color); color("overlay_unsung", overlay.unsung_color); color("overlay_bg_color", overlay.background_color);
         if (overlay.enabled) request_current_lyrics();
+        flag("shortcuts_enabled", g_ui.shortcuts.enabled);
+        if (prefs["shortcuts_keys"].is_array() && prefs["shortcuts_keys"].size() == g_ui.shortcuts.keys.size()) {
+            const int max_key = std::max(0, int(platform::shortcut_keys().size()) - 1);
+            for (size_t i = 0; i < g_ui.shortcuts.keys.size(); ++i)
+                if (prefs["shortcuts_keys"][i].type == js::Type::Number && std::isfinite(prefs["shortcuts_keys"][i].number))
+                    g_ui.shortcuts.keys[i] = int(std::clamp(prefs["shortcuts_keys"][i].number, 0.0, double(max_key)));
+        }
+        if (prefs["shortcuts_modifiers"].is_array() && prefs["shortcuts_modifiers"].size() == g_ui.shortcuts.modifiers.size()) {
+            const int max_mod = std::max(0, int(platform::shortcut_modifiers().size()) - 1);
+            for (size_t i = 0; i < g_ui.shortcuts.modifiers.size(); ++i)
+                if (prefs["shortcuts_modifiers"][i].type == js::Type::Number && std::isfinite(prefs["shortcuts_modifiers"][i].number))
+                    g_ui.shortcuts.modifiers[i] = int(std::clamp(prefs["shortcuts_modifiers"][i].number, 0.0, double(max_mod)));
+        }
+        flag("fg_shortcuts_enabled", g_ui.fg_shortcuts.enabled);
+        if (prefs["fg_shortcuts_keys"].is_array() && prefs["fg_shortcuts_keys"].size() == g_ui.fg_shortcuts.keys.size()) {
+            const int max_key = std::max(0, int(fg_shortcut_keys().size()) - 1);
+            for (size_t i = 0; i < g_ui.fg_shortcuts.keys.size(); ++i)
+                if (prefs["fg_shortcuts_keys"][i].type == js::Type::Number && std::isfinite(prefs["fg_shortcuts_keys"][i].number))
+                    g_ui.fg_shortcuts.keys[i] = int(std::clamp(prefs["fg_shortcuts_keys"][i].number, 0.0, double(max_key)));
+        }
+        if (prefs["fg_shortcuts_modifiers"].is_array() && prefs["fg_shortcuts_modifiers"].size() == g_ui.fg_shortcuts.modifiers.size()) {
+            const int max_mod = std::max(0, int(fg_shortcut_modifiers().size()) - 1);
+            for (size_t i = 0; i < g_ui.fg_shortcuts.modifiers.size(); ++i)
+                if (prefs["fg_shortcuts_modifiers"][i].type == js::Type::Number && std::isfinite(prefs["fg_shortcuts_modifiers"][i].number))
+                    g_ui.fg_shortcuts.modifiers[i] = int(std::clamp(prefs["fg_shortcuts_modifiers"][i].number, 0.0, double(max_mod)));
+        }
         flag("prefer_downloaded", g_ui.prefer_downloaded); flag("smooth_playback", g_ui.smooth_playback);
         flag("sleep_fade", g_ui.sleep_fade); flag("pause_on_disconnect", g_ui.pause_on_disconnect);
         flag("pause_on_suspend", g_ui.pause_on_suspend); flag("resume_after_suspend", g_ui.resume_after_suspend);
@@ -4724,6 +5056,42 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
         if (prefs["mode"].type == js::Type::Number && std::isfinite(prefs["mode"].number)) set_play_mode(PlayMode(int(std::clamp(prefs["mode"].num(), 0.0, 3.0))));
         // 恢复备份不能突然提高正在播放的音量。
         if (prefs["volume"].type == js::Type::Number && std::isfinite(prefs["volume"].number)) set_volume(std::min(g_ui.volume, float(std::clamp(prefs["volume"].num(), 0.0, 100.0))));
+        if (include_cookies) {
+            if (prefs["netease_cookie"].type == js::Type::String && !prefs["netease_cookie"].str().empty()) {
+                const auto cookie = prefs["netease_cookie"].str();
+                const auto uid = prefs["netease_uid"].str();
+                const bool changed = cookie != g_ui.settings.netease_cookie || (!uid.empty() && uid != g_ui.ne_uid);
+                g_ui.settings.netease_cookie = cookie;
+                if (!uid.empty()) g_ui.ne_uid = uid;
+                if (changed) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_ne.m);
+                        g_ne.cookie = g_ui.settings.netease_cookie;
+                        g_ne.uid = g_ui.ne_uid;
+                        g_ne.logged = true;
+                        g_ne.err.clear();
+                    }
+                    ne_refresh();
+                }
+            }
+            if (prefs["qq_cookie"].type == js::Type::String && !prefs["qq_cookie"].str().empty()) {
+                const auto cookie = prefs["qq_cookie"].str();
+                const auto uin = prefs["qq_uin"].str();
+                const bool changed = cookie != g_ui.settings.qq_cookie || (!uin.empty() && uin != g_ui.qq_uin);
+                g_ui.settings.qq_cookie = cookie;
+                if (!uin.empty()) g_ui.qq_uin = uin;
+                if (changed) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_qq.m);
+                        g_qq.cookie = g_ui.settings.qq_cookie;
+                        g_qq.uin = g_ui.qq_uin;
+                        g_qq.logged = true;
+                        g_qq.err.clear();
+                    }
+                    qq_refresh();
+                }
+            }
+        }
         g_player.set_normalization(g_ui.normalize_volume); cancel_preload();
     }
     if (eq && prefs["eq"].is_array() && prefs["eq"].size() == 10) {
@@ -4746,6 +5114,414 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
     }
     g_ui.config_dirty = true;
 }
+// =============================================================================
+//  WebDAV 云同步（设置 / 歌单 / 收藏 / 订阅）
+// =============================================================================
+
+static std::atomic<bool> g_webdav_busy{false};
+static std::string g_webdav_progress; // 仅 UI 线程读写
+
+bool webdav_busy() { return g_webdav_busy.load(); }
+const std::string& webdav_progress() { return g_webdav_progress; }
+
+static void webdav_apply_subscriptions_worker(const webdav::SyncBundle& remote,
+                                              bool prefer_remote,
+                                              int& subs_added,
+                                              int& subs_pulled,
+                                              int& subs_failed) {
+    subs_added = subs_pulled = subs_failed = 0;
+    if (!remote.has_subscriptions) return;
+    auto& sub_store = lx::sub::Store::instance();
+    if (!sub_store.load()) return;
+    std::string sub_err;
+    if (prefer_remote) {
+        sub_store.set_auto_update_on_start(remote.sub_auto_update, sub_err);
+    }
+    const auto local_subs = sub_store.list();
+    std::vector<lx::sub::Subscription> added_from_remote;
+    auto merged = webdav::merge_subscriptions(local_subs, remote.subscriptions, prefer_remote, &added_from_remote);
+    subs_added = int(added_from_remote.size());
+
+    const std::string dir = lx::default_dir();
+    if (dir.empty()) return;
+    platform::make_dirs(dir);
+
+    std::set<std::string> loaded_keys;
+    for (const auto& entry : lx::Engine::instance().entries()) {
+        loaded_keys.insert(lx::Engine::canonical_file_key(
+            platform::fs::u8path(entry.second).filename().u8string()));
+    }
+
+    for (auto& sub : merged) {
+        if (g_shutdown.load()) break;
+        const std::string full = sub.file.empty() ? std::string() : platform::join(dir, sub.file);
+        if (!full.empty() && platform::exists(full)) {
+            sub_store.upsert(sub, sub_err);
+            const std::string key = lx::Engine::canonical_file_key(sub.file);
+            if (!loaded_keys.count(key)) {
+                lx::Engine::instance().load_files(dir, {sub.file});
+                loaded_keys.insert(key);
+            }
+            continue;
+        }
+        const std::string label = sub.name.empty() ? sub.url : sub.name;
+        post_ui([label] { g_webdav_progress = "正在拉取云端订阅音源：" + label + "…"; });
+        lx::sub::SyncOutcome outcome;
+        try {
+            outcome = lx::sub::pull_and_install(sub.url, true, dir, lx::Engine::instance(), sub_store);
+        } catch (const std::exception& e) {
+            outcome.kind = lx::sub::SyncOutcome::Kind::Failed;
+            outcome.error = e.what();
+        } catch (...) {
+            outcome.kind = lx::sub::SyncOutcome::Kind::Failed;
+            outcome.error = "拉取订阅异常";
+        }
+        if (outcome.kind == lx::sub::SyncOutcome::Kind::Failed) {
+            ++subs_failed;
+            if (!sub.file.empty()) {
+                sub.last_ok = false;
+                sub.last_status = "同步拉取失败：" + outcome.error;
+                sub_store.upsert(sub, sub_err);
+            }
+        } else {
+            ++subs_pulled;
+        }
+    }
+}
+
+void webdav_test_connection() {
+    if (g_webdav_busy.exchange(true)) { toast("WebDAV 正在执行同步任务，请稍候"); return; }
+    std::string norm, norm_err;
+    if (!webdav::normalize_base_url(g_ui.webdav.url, norm, norm_err)) {
+        g_webdav_busy.store(false);
+        toast(norm_err, 6000);
+        return;
+    }
+    auto cfg = g_ui.webdav;
+    g_ui.webdav_dirty = false;
+    g_webdav_progress = "正在测试 WebDAV 连接…";
+    run_task([cfg]() mutable {
+        struct Done { ~Done() { g_webdav_busy.store(false); } } done;
+        net::CancelScope cancel([] { return g_shutdown.load(); });
+        std::string save_err;
+        webdav::Store::instance().save(cfg, save_err);
+        std::string msg, err;
+        const bool ok = webdav::test_connection(cfg, msg, err);
+        if (g_shutdown.load()) return;
+        cfg.last_ok = ok;
+        cfg.last_status = ok ? msg : err;
+        webdav::Store::instance().save(cfg, save_err);
+        post_ui([ok, status = cfg.last_status] {
+            g_webdav_progress.clear();
+            g_ui.webdav.last_ok = ok;
+            g_ui.webdav.last_status = status;
+            toast(status, ok ? 5000 : 7000);
+        });
+    }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
+}
+
+void webdav_upload() {
+    if (g_webdav_busy.exchange(true)) { toast("WebDAV 正在执行同步任务，请稍候"); return; }
+    std::string norm, norm_err;
+    if (!webdav::normalize_base_url(g_ui.webdav.url, norm, norm_err)) {
+        g_webdav_busy.store(false);
+        toast(norm_err, 6000);
+        return;
+    }
+    auto cfg = g_ui.webdav;
+    g_ui.webdav_dirty = false;
+    const auto lib_snap = g_library;
+    const auto prefs_json = portable_preferences(cfg.sync_cookies);
+    g_webdav_progress = "正在打包并上传到 WebDAV…";
+    run_task([cfg, lib_snap, prefs_json]() mutable {
+        struct Done { ~Done() { g_webdav_busy.store(false); } } done;
+        net::CancelScope cancel([] { return g_shutdown.load(); });
+        std::string err;
+        webdav::Store::instance().save(cfg, err);
+
+        auto& sub_store = lx::sub::Store::instance();
+        sub_store.load();
+        const auto subs = sub_store.list();
+        const bool sub_auto = sub_store.auto_update_on_start();
+        const long long now_sec = static_cast<long long>(std::time(nullptr));
+
+        std::string payload;
+        if (!webdav::encode_bundle(*lib_snap, prefs_json, sub_auto, subs, kVersion, now_sec, payload, err)) {
+            cfg.last_ok = false; cfg.last_status = err;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([err] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = err; toast(err, 7000); });
+            return;
+        }
+        std::string etag;
+        if (!webdav::put_bundle(cfg, payload, etag, err)) {
+            if (g_shutdown.load()) return;
+            cfg.last_ok = false; cfg.last_status = err;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([err] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = err; toast(err, 7000); });
+            return;
+        }
+        if (g_shutdown.load()) return;
+        const std::string status = "已上传到云端（" + std::to_string(lib_snap->playlists.size()) + " 个歌单 · " +
+                                   std::to_string(subs.size()) + " 个订阅）";
+        cfg.last_ok = true;
+        cfg.last_sync_at = now_sec;
+        if (!etag.empty()) cfg.last_etag = etag;
+        cfg.last_status = status;
+        std::string ignore;
+        webdav::Store::instance().save(cfg, ignore);
+        post_ui([status, now_sec, etag] {
+            g_webdav_progress.clear();
+            g_ui.webdav.last_ok = true;
+            g_ui.webdav.last_sync_at = now_sec;
+            if (!etag.empty()) g_ui.webdav.last_etag = etag;
+            g_ui.webdav.last_status = status;
+            toast(status, 6000);
+        });
+    }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
+}
+
+void webdav_download() {
+    if (g_webdav_busy.exchange(true)) { toast("WebDAV 正在执行同步任务，请稍候"); return; }
+    std::string norm, norm_err;
+    if (!webdav::normalize_base_url(g_ui.webdav.url, norm, norm_err)) {
+        g_webdav_busy.store(false);
+        toast(norm_err, 6000);
+        return;
+    }
+    auto cfg = g_ui.webdav;
+    g_ui.webdav_dirty = false;
+    const auto lib_snap = g_library;
+    const auto backup_prefs = portable_preferences(false);
+    const auto epoch = g_library_epoch;
+    g_webdav_progress = "正在从 WebDAV 拉取同步包…";
+    run_task([cfg, lib_snap, backup_prefs, epoch]() mutable {
+        struct Done { ~Done() { g_webdav_busy.store(false); } } done;
+        net::CancelScope cancel([] { return g_shutdown.load(); });
+        std::string err;
+        webdav::Store::instance().save(cfg, err);
+
+        std::string body, etag;
+        bool not_found = false;
+        const bool got = webdav::get_bundle(cfg, body, etag, not_found, err);
+        if (g_shutdown.load()) return;
+        if (!got) {
+            const std::string msg = not_found ? "云端尚无同步数据，请先上传或执行同步" : err;
+            cfg.last_ok = false; cfg.last_status = msg;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([msg] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = msg; toast(msg, 7000); });
+            return;
+        }
+        webdav::SyncBundle remote;
+        if (!webdav::decode_bundle(body, remote, err)) {
+            cfg.last_ok = false; cfg.last_status = err;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([err] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = err; toast(err, 7000); });
+            return;
+        }
+
+        try { backup_library(*lib_snap, backup_prefs, true); } catch (...) {}
+
+        int subs_added = 0, subs_pulled = 0, subs_failed = 0;
+        webdav_apply_subscriptions_worker(remote, true, subs_added, subs_pulled, subs_failed);
+        if (g_shutdown.load()) return;
+
+        auto merged_lib = std::make_shared<library::Library>(
+            remote.has_library ? webdav::merge_libraries(*lib_snap, remote.library, true) : *lib_snap);
+        const long long now_sec = static_cast<long long>(std::time(nullptr));
+        std::string status = "已从云端拉取（" + std::to_string(merged_lib->playlists.size()) + " 个歌单";
+        if (subs_added || subs_pulled) {
+            status += " · 新增订阅 " + std::to_string(subs_added);
+            if (subs_pulled) status += " · 拉取脚本 " + std::to_string(subs_pulled);
+        }
+        if (subs_failed) status += " · 订阅失败 " + std::to_string(subs_failed);
+        status += "）";
+
+        cfg.last_ok = true;
+        cfg.last_sync_at = now_sec;
+        if (!etag.empty()) cfg.last_etag = etag;
+        cfg.last_status = status;
+        std::string ignore;
+        webdav::Store::instance().save(cfg, ignore);
+
+        post_ui([merged_lib, prefs = std::move(remote.preferences), has_library = remote.has_library,
+                 sync_cookies = cfg.sync_cookies, epoch, status, now_sec, etag, subs_pulled]() mutable {
+            g_webdav_progress.clear();
+            g_ui.webdav.last_ok = true;
+            g_ui.webdav.last_sync_at = now_sec;
+            if (!etag.empty()) g_ui.webdav.last_etag = etag;
+            g_ui.webdav.last_status = status;
+            if (prefs.is_object()) {
+                restore_preferences(prefs, true, true, true, sync_cookies);
+                save_config();
+            }
+            if (has_library && epoch == g_library_epoch) {
+                library_edit([merged_lib](library::Library& next) { next = *merged_lib; }, {}, false, "WebDAV 拉取同步");
+            }
+            if (subs_pulled > 0) lx_check_sources();
+            toast(status, 7000);
+        });
+    }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
+}
+
+void webdav_sync(bool quiet) {
+    if (g_webdav_busy.exchange(true)) {
+        if (!quiet) toast("WebDAV 正在执行同步任务，请稍候");
+        return;
+    }
+    std::string norm, norm_err;
+    if (!webdav::normalize_base_url(g_ui.webdav.url, norm, norm_err)) {
+        g_webdav_busy.store(false);
+        if (!quiet) toast(norm_err, 6000);
+        return;
+    }
+    auto cfg = g_ui.webdav;
+    g_ui.webdav_dirty = false;
+    const auto lib_snap = g_library;
+    const auto prefs_json = portable_preferences(cfg.sync_cookies);
+    const auto backup_prefs = portable_preferences(false);
+    const auto epoch = g_library_epoch;
+    g_webdav_progress = "正在连接 WebDAV 同步…";
+    run_task([cfg, lib_snap, prefs_json, backup_prefs, epoch, quiet]() mutable {
+        bool handed_off = false;
+        struct Done {
+            bool& handed_off;
+            ~Done() { if (!handed_off) g_webdav_busy.store(false); }
+        } done{handed_off};
+        net::CancelScope cancel([] { return g_shutdown.load(); });
+        std::string err;
+        webdav::Store::instance().save(cfg, err);
+
+        const auto fail = [&](const std::string& msg) {
+            cfg.last_ok = false; cfg.last_status = msg;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([msg] {
+                g_webdav_progress.clear();
+                g_ui.webdav.last_ok = false;
+                g_ui.webdav.last_status = msg;
+                toast("WebDAV 同步失败：" + msg, 8000);
+            });
+        };
+
+        std::string body, etag;
+        bool not_found = false;
+        const bool got = webdav::get_bundle(cfg, body, etag, not_found, err);
+        if (g_shutdown.load()) return;
+
+        // 云端尚无文件：直接执行首次上传。
+        if (not_found) {
+            auto& sub_store = lx::sub::Store::instance();
+            sub_store.load();
+            const auto subs = sub_store.list();
+            const bool sub_auto = sub_store.auto_update_on_start();
+            const long long now_sec = static_cast<long long>(std::time(nullptr));
+            std::string payload;
+            if (!webdav::encode_bundle(*lib_snap, prefs_json, sub_auto, subs, kVersion, now_sec, payload, err)) {
+                fail(err);
+                return;
+            }
+            std::string put_etag;
+            if (!webdav::put_bundle(cfg, payload, put_etag, err)) {
+                if (!g_shutdown.load()) fail(err);
+                return;
+            }
+            if (g_shutdown.load()) return;
+            const std::string status = "首次同步已上传（" + std::to_string(lib_snap->playlists.size()) +
+                                       " 个歌单 · " + std::to_string(subs.size()) + " 个订阅）";
+            cfg.last_ok = true;
+            cfg.last_sync_at = now_sec;
+            if (!put_etag.empty()) cfg.last_etag = put_etag;
+            cfg.last_status = status;
+            std::string ignore; webdav::Store::instance().save(cfg, ignore);
+            post_ui([status, now_sec, put_etag, quiet] {
+                g_webdav_progress.clear();
+                g_ui.webdav.last_ok = true;
+                g_ui.webdav.last_sync_at = now_sec;
+                if (!put_etag.empty()) g_ui.webdav.last_etag = put_etag;
+                g_ui.webdav.last_status = status;
+                if (!quiet) toast(status, 6000);
+            });
+            return;
+        }
+
+        if (!got) { fail(err); return; }
+
+        webdav::SyncBundle remote;
+        if (!webdav::decode_bundle(body, remote, err)) { fail(err); return; }
+
+        const bool prefer_remote = remote.updated_at > cfg.last_sync_at;
+        try { backup_library(*lib_snap, backup_prefs, true); } catch (...) {}
+
+        int subs_added = 0, subs_pulled = 0, subs_failed = 0;
+        webdav_apply_subscriptions_worker(remote, prefer_remote, subs_added, subs_pulled, subs_failed);
+        if (g_shutdown.load()) return;
+
+        auto merged_lib = std::make_shared<library::Library>(
+            remote.has_library ? webdav::merge_libraries(*lib_snap, remote.library, prefer_remote) : *lib_snap);
+
+        auto& sub_store = lx::sub::Store::instance();
+        sub_store.load();
+        const auto final_subs = sub_store.list();
+        const bool final_sub_auto = sub_store.auto_update_on_start();
+
+        handed_off = true;
+        post_ui([cfg, merged_lib, prefs = std::move(remote.preferences), has_library = remote.has_library,
+                 prefer_remote, final_subs, final_sub_auto, subs_added, subs_pulled, subs_failed, epoch, quiet]() mutable {
+            if (g_shutdown.load()) { g_webdav_busy.store(false); g_webdav_progress.clear(); return; }
+            if (prefer_remote && prefs.is_object()) {
+                restore_preferences(prefs, true, true, true, cfg.sync_cookies);
+                save_config();
+            }
+            if (has_library && epoch == g_library_epoch) {
+                library_edit([merged_lib](library::Library& next) { next = *merged_lib; }, {}, false, "WebDAV 双向同步");
+            }
+            if (subs_pulled > 0) lx_check_sources();
+
+            const auto final_prefs = portable_preferences(cfg.sync_cookies);
+            g_webdav_progress = "正在回写合并数据到 WebDAV…";
+            run_task([cfg, merged_lib, final_prefs, final_subs, final_sub_auto, subs_added, subs_pulled, subs_failed, quiet]() mutable {
+                struct Phase2Done { ~Phase2Done() { g_webdav_busy.store(false); } } done2;
+                net::CancelScope cancel2([] { return g_shutdown.load(); });
+                const long long now_sec = static_cast<long long>(std::time(nullptr));
+                std::string payload, err2;
+                if (!webdav::encode_bundle(*merged_lib, final_prefs, final_sub_auto, final_subs, kVersion, now_sec, payload, err2)) {
+                    cfg.last_ok = false; cfg.last_status = err2;
+                    std::string ignore; webdav::Store::instance().save(cfg, ignore);
+                    post_ui([err2] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = err2; toast("WebDAV 回写失败：" + err2, 8000); });
+                    return;
+                }
+                std::string put_etag;
+                if (!webdav::put_bundle(cfg, payload, put_etag, err2)) {
+                    if (g_shutdown.load()) return;
+                    cfg.last_ok = false; cfg.last_status = err2;
+                    std::string ignore; webdav::Store::instance().save(cfg, ignore);
+                    post_ui([err2] { g_webdav_progress.clear(); g_ui.webdav.last_ok = false; g_ui.webdav.last_status = err2; toast("WebDAV 回写失败：" + err2, 8000); });
+                    return;
+                }
+                if (g_shutdown.load()) return;
+                std::string status = "双向同步完成（" + std::to_string(merged_lib->playlists.size()) + " 个歌单 · " +
+                                     std::to_string(final_subs.size()) + " 个订阅";
+                if (subs_added) status += " · 新增 " + std::to_string(subs_added);
+                if (subs_pulled) status += " · 拉取脚本 " + std::to_string(subs_pulled);
+                if (subs_failed) status += " · 订阅拉取失败 " + std::to_string(subs_failed);
+                status += "）";
+                cfg.last_ok = true;
+                cfg.last_sync_at = now_sec;
+                if (!put_etag.empty()) cfg.last_etag = put_etag;
+                cfg.last_status = status;
+                std::string ignore; webdav::Store::instance().save(cfg, ignore);
+                post_ui([status, now_sec, put_etag, quiet] {
+                    g_webdav_progress.clear();
+                    g_ui.webdav.last_ok = true;
+                    g_ui.webdav.last_sync_at = now_sec;
+                    if (!put_etag.empty()) g_ui.webdav.last_etag = put_etag;
+                    g_ui.webdav.last_status = status;
+                    if (!quiet) toast(status, 6000);
+                });
+            }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
+        });
+    }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
+}
+
 void choose_backup(bool save) {
     if (g_ui.transfer_choosing) return;
     g_ui.transfer_choosing = true;
@@ -5888,6 +6664,11 @@ ViewModel view_model() {
 bool initialize(bool smoke_test) {
     net::shutdown_signal = &g_shutdown;
     if (!smoke_test) config::load(g_ui);
+    if (!smoke_test) {
+        g_ui.webdav = webdav::Store::instance().get();
+        if (!webdav::Store::instance().store_error().empty())
+            toast(webdav::Store::instance().store_error(), 8000);
+    }
     g_prefer_downloaded.store(g_ui.prefer_downloaded);
     g_auto_backup.store(g_ui.auto_backup && !smoke_test);
     if (!smoke_test) downloads_load();
@@ -6375,8 +7156,19 @@ void bootstrap(bool initial_search, bool smoke_test) {
 #endif
             if (g_shutdown.load()) return;
             if (lx::Engine::instance().load_dir(dir) < 0) throw std::runtime_error(lx::Engine::instance().preferences_error());
+            auto& sub_store = lx::sub::Store::instance();
+            sub_store.load();
+            if (!g_shutdown.load() && sub_store.auto_update_on_start()) {
+                lx_run_subscriptions_batch(true, true);
+            }
             lx::Engine::instance().restore_metrics(platform::network_signature());
             if (!migration_error.empty()) post_ui([migration_error] { toast("部分旧音源未迁移，请重新导入：" + migration_error, 6000); });
+            if (!g_shutdown.load()) {
+                post_ui([] {
+                    if (!g_shutdown.load() && g_ui.webdav.auto_sync_on_start && g_ui.webdav.configured())
+                        webdav_sync(true);
+                });
+            }
         });
     }
     if (!smoke_test) queue_load();
@@ -6400,12 +7192,17 @@ void finish_frame(float frame_ms) {
             lx::Engine::instance().update_network(platform::network_signature());
         }, [] { collecting.store(false); });
     }
-        // Cookie / 音量 / 音源开关变了就落盘，节流到 2 秒一次，别每帧写文件
-        if (g_ui.config_dirty) {
+        // Cookie / 音量 / 音源开关 / WebDAV 配置变了就落盘，节流到 2 秒一次，别每帧写文件
+        if (g_ui.config_dirty || g_ui.webdav_dirty) {
             const double now_s = double(platform::ticks()) / 1000.0;
             if (now_s - g_ui.last_save_s > 2.0) {
                 g_ui.last_save_s = now_s;
-                save_config();
+                if (g_ui.config_dirty) save_config();
+                if (g_ui.webdav_dirty) {
+                    g_ui.webdav_dirty = false;
+                    const auto cfg = g_ui.webdav;
+                    run_task([cfg] { std::string err; webdav::Store::instance().save(cfg, err); });
+                }
             }
         }
 
@@ -6452,6 +7249,11 @@ void shutdown(bool smoke_test) {
     if (!smoke_test) lx::Engine::instance().save_metrics(platform::network_signature());
     if (!smoke_test) {
         save_config();
+        if (g_ui.webdav_dirty) {
+            std::string err;
+            webdav::Store::instance().save(g_ui.webdav, err);
+            g_ui.webdav_dirty = false;
+        }
         queue_save(); // 后台任务全部结束后保存最终队列。
     }
     g_win = nullptr;

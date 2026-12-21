@@ -169,6 +169,105 @@ struct Ctx {
 
 struct ErrorDetails { bool open = false; std::string title, text; };
 static ErrorDetails error_details;
+
+// aino 0.5.6 的 Ui::input() 使用 widget_id("input", ..., ptr) 作为焦点标识；
+// 统一通过这组辅助函数读写输入框焦点，避免原始指针与哈希 ID 不一致导致 Enter/聚焦失效。
+static void* input_focus_token(aino::Ui& ui, const std::string* value) {
+    if (!value) return nullptr;
+    const uint64_t id = ui.impl
+        ? ui.impl->widget_id("input", {}, 0, uint64_t(reinterpret_cast<uintptr_t>(value)))
+        : aino::detail::hash_combine(aino::detail::hash_string("input"), uint64_t(reinterpret_cast<uintptr_t>(value)));
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(id));
+}
+static bool input_focused(aino::Ui& ui, const std::string* value) {
+    return value && ui.focused_id() == input_focus_token(ui, value);
+}
+static void focus_input(aino::Ui& ui, std::string* value) {
+    if (!value) { ui.set_focus(nullptr); return; }
+    ui.set_focus(input_focus_token(ui, value));
+    if (ui.impl) {
+        ui.impl->caret = aino::utf8_count(*value);
+        ui.impl->sel_anchor = 0;
+    }
+}
+static bool input_enter_pressed(aino::Ui& ui, const std::string* value) {
+    if (!input_focused(ui, value)) return false;
+    if (ui.impl && !ui.impl->ime_comp.empty()) return false;
+    const auto& keys = ui.input();
+    return keys.key_pressed[aino::KEY_ENTER] && !keys.key_ctrl[aino::KEY_ENTER] &&
+           !keys.key_alt[aino::KEY_ENTER] && !keys.key_super[aino::KEY_ENTER];
+}
+
+// 平台后端仅在鼠标按下帧（WM_LBUTTONDBLCLK 等）置位 double_click，
+// 而 Ui::item() 在松手帧才返回点击；跨帧跟踪同一行的双击状态。
+struct RowClickTracker {
+    bool press_double_click = false;
+    unsigned long long last_press_ms = 0;
+    float last_press_x = -1e6f, last_press_y = -1e6f;
+    std::string last_row_key;
+    unsigned long long last_row_ms = 0;
+
+    void begin_frame(const aino::Input& raw) {
+        if (raw.pressed[0]) {
+            const auto now = ui_ticks();
+            const float dx = raw.mouse.x - last_press_x;
+            const float dy = raw.mouse.y - last_press_y;
+            const bool rapid = last_press_ms > 0 && now >= last_press_ms && (now - last_press_ms) <= 450 &&
+                               (dx * dx + dy * dy) <= 64.0f;
+            press_double_click = raw.double_click || rapid;
+            last_press_ms = now;
+            last_press_x = raw.mouse.x;
+            last_press_y = raw.mouse.y;
+        }
+    }
+    bool consume_double_click(const std::string& row_key) {
+        const auto now = ui_ticks();
+        const bool same_row = !row_key.empty() && last_row_key == row_key &&
+                              last_row_ms > 0 && now >= last_row_ms && (now - last_row_ms) <= 550;
+        if (press_double_click && same_row) {
+            last_row_key.clear();
+            last_row_ms = 0;
+            press_double_click = false;
+            return true;
+        }
+        last_row_key = row_key;
+        last_row_ms = now;
+        return false;
+    }
+    void end_frame(const aino::Input& raw) {
+        if (raw.released[0] || !raw.down[0]) press_double_click = false;
+    }
+};
+static RowClickTracker row_clicks;
+
+static int fg_key_code(int key_idx) {
+    static constexpr int kCodes[] = {
+        aino::KEY_SPACE, aino::KEY_UP, aino::KEY_DOWN, aino::KEY_LEFT, aino::KEY_RIGHT,
+        'S', 'K', 'F', 'P', 'L', 'J', 'M', 'N', 'B',
+        aino::KEY_F2, aino::KEY_F3, aino::KEY_F4, aino::KEY_F6,
+        aino::KEY_F7, aino::KEY_F8, aino::KEY_F9, 0
+    };
+    return (key_idx >= 0 && key_idx < 21) ? kCodes[key_idx] : 0;
+}
+static bool fg_shortcut_triggered(const aino::Input& keys, const ForegroundShortcutSettings& cfg,
+                                  int action, bool allow_repeat = false) {
+    if (!cfg.enabled || action < 0 || action >= int(cfg.keys.size())) return false;
+    const int code = fg_key_code(cfg.keys[size_t(action)]);
+    if (!code) return false;
+    const bool fired = allow_repeat ? keys.key_hit(code) : keys.key_pressed[code];
+    if (!fired) return false;
+    const int mod = std::clamp(cfg.modifiers[size_t(action)], 0, 4);
+    const bool ctrl = keys.key_ctrl[code], shift = keys.key_shift[code],
+               alt = keys.key_alt[code], super = keys.key_super[code];
+    switch (mod) {
+        case 0: return !ctrl && !shift && !alt && !super;
+        case 1: return ctrl && !shift && !alt && !super;
+        case 2: return !ctrl && !shift && alt && !super;
+        case 3: return !ctrl && shift && !alt && !super;
+        case 4: return ctrl && shift && !alt && !super;
+        default: return false;
+    }
+}
 static std::string error_summary(const std::string& error) {
     const auto end = error.find_first_of("\r\n");
     auto line = error.substr(0, end);
@@ -608,6 +707,7 @@ static void sidebar(Ctx& c) {
     for (int i = 0; i < 7; ++i) {
         const Rect box{12, 66.0f + float(i) * 32.0f, w - 24, 30};
         if (c.ui.nav_item(navs[i], c.model.ui.tab == tabs[i], box, Style().padded(34, 0))) {
+            c.ui.set_focus(nullptr);
             if (tabs[i] == 3 && c.model.ui.tab == 3 && c.model.playlist.open) playlist_home();
             c.model.ui.tab = tabs[i];
         }
@@ -818,25 +918,36 @@ static void result_row(Ctx& c, const music::Track& t, int index, const Rect& box
     c.ui.tooltip(favorite, saved ? "取消收藏" : "收藏歌曲");
     c.ui.tooltip(qa, "添加到播放队列");
     c.ui.tooltip(dl, dl_failed ? "下载失败，点击重试" : dl_done ? "已下载" : "下载歌曲");
-    if (dl_clicked) start_download(t, c.model.ui.settings);
-    if (favorite_clicked) favorite_toggle(t);
-    if (parts_clicked) bilibili_open_parts(t);
+    if (dl_clicked) { c.ui.set_focus(nullptr); start_download(t, c.model.ui.settings); }
+    if (favorite_clicked) { c.ui.set_focus(nullptr); favorite_toggle(t); }
+    if (parts_clicked) { c.ui.set_focus(nullptr); bilibili_open_parts(t); }
     if (qa_clicked) {
+        c.ui.set_focus(nullptr);
         // 「＋」= 追加到队列末尾（不覆盖当前列表）
         if (queue_push(t)) toast("已加入队列：" + t.title, 2600);
         else toast("队列里已经有这首了", 2600);
     }
     if (pill_clicked >= 0 && pill_clicked != chosen) {
+        c.ui.set_focus(nullptr);
         if (playlist_mode) playlist_choose_source(index, pill_clicked, is_playing);
         else choose_search_source(index, pill_clicked, is_playing);
     }
-    if (cover_clicked) { if (playlist_mode) playlist_play(index); else play_search_result(index); }
+    if (cover_clicked) {
+        c.ui.set_focus(nullptr);
+        if (playlist_mode) playlist_play(index); else play_search_result(index);
+    }
     else if (row_clicked) {
+        const std::string row_key = std::string(playlist_mode ? "pl:" : "sr:") + std::to_string(index) + ":" + uid;
         if (row_selection) {
-            if (c.ui.input().double_click) { if (playlist_mode) playlist_play(index); else play_search_result(index); }
-            else select_song(c, uid);
+            if (row_clicks.consume_double_click(row_key)) {
+                c.ui.set_focus(nullptr);
+                if (playlist_mode) playlist_play(index); else play_search_result(index);
+            } else {
+                select_song(c, uid);
+            }
             return;
         }
+        c.ui.set_focus(nullptr);
         if (playlist_mode) playlist_play(index); else play_search_result(index);
     }
 }
@@ -1097,10 +1208,19 @@ static void queue_row(Ctx& c, const music::Track& track, int index, const Rect& 
     c.ui.muted_text(ellipsize(c.ui, detail, width, 10.5f), {x, box.y + 33, width, 17}, Style().font(10.5f));
     if (saved || hover) c.ui.system_icon(SystemIcon::Star, favorite.center(13, 13), saved ? c.th.tint : c.th.label3);
     if (hover) c.ui.system_icon(SystemIcon::Close, remove.center(10, 10), c.th.label3);
-    if (save_clicked) favorite_toggle(track);
-    else if (remove_clicked) queue_remove(index);
-    else if (cover_clicked) start_play(index);
-    else if (clicked) { if (row_selection) { if (c.ui.input().double_click) start_play(index); else select_song(c, track_uid(track)); } else start_play(index); }
+    if (save_clicked) { c.ui.set_focus(nullptr); favorite_toggle(track); }
+    else if (remove_clicked) { c.ui.set_focus(nullptr); queue_remove(index); }
+    else if (cover_clicked) { c.ui.set_focus(nullptr); start_play(index); }
+    else if (clicked) {
+        const std::string row_key = "q:" + std::to_string(index) + ":" + track_uid(track);
+        if (row_selection) {
+            if (row_clicks.consume_double_click(row_key)) { c.ui.set_focus(nullptr); start_play(index); }
+            else select_song(c, track_uid(track));
+        } else {
+            c.ui.set_focus(nullptr);
+            start_play(index);
+        }
+    }
 }
 struct QueueDrag { std::string uid; int target = -1; float last_scroll = 0; };
 static QueueDrag queue_drag;
@@ -1516,7 +1636,10 @@ static void tab_search(Ctx& c) {
     const bool compact = mw < 470.0f;
     c.ui.heading("在线搜索", {mx, 20, compact ? mw - 130 : 108.0f, 30});
     // 类型切换不改动输入框实现，保留已确认正常的 IME 路径。
-    if (c.ui.segmented({"歌曲", "歌单"}, &c.model.ui.search_kind, {mx + mw - 126, 20, 126, 28}, Style().font(11))) song_menu = {};
+    if (c.ui.segmented({"歌曲", "歌单"}, &c.model.ui.search_kind, {mx + mw - 126, 20, 126, 28}, Style().font(11))) {
+        c.ui.set_focus(nullptr);
+        song_menu = {};
+    }
     const float field_y = 58.0f;
     const float field_x = mx;
     const float search_btn = compact ? 76.0f : 84.0f;
@@ -1524,9 +1647,10 @@ static void tab_search(Ctx& c) {
     c.ui.search_field(&c.model.ui.query, field, Style().font(12).hint(c.model.ui.search_kind ? "输入在线歌单名称" : "歌曲 / 歌手 / 专辑"));
     if (c.ui.button((c.model.ui.search_kind ? c.model.playlist_search.loading : c.s.searching) ? "搜索中…" : "搜索", {field.right() + 8.0f, field_y, search_btn, 32},
                     Style().primary().font(12.5f))) {
+        c.ui.set_focus(nullptr);
         if (c.model.ui.search_kind) search_playlists(); else start_search();
     }
-    if (c.ui.pointer_available() && c.ui.focused_id() == &c.model.ui.query && c.ui.input().key_pressed[KEY_ENTER]) {
+    if (input_enter_pressed(c.ui, &c.model.ui.query)) {
         if (c.model.ui.search_kind) search_playlists(); else start_search();
     }
     if (c.model.ui.search_kind) {
@@ -1569,6 +1693,7 @@ static void tab_search(Ctx& c) {
     const float filter_y = field_y + 42.0f;
     const Rect chips{mx, filter_y, std::min(mw, 480.0f), 24};
     if (c.ui.toggle_group_multi({"网易云", "QQ", "酷我", "酷狗", "咪咕", "B 站"}, &mask, chips, Style().font(11.0f))) {
+        c.ui.set_focus(nullptr);
         std::uint32_t next = 0;
         for (int k = 0; k < music::kPlatformCount; ++k)
             if ((mask >> k) & 1u) next |= 1u << int(music::kPlatforms[k]);
@@ -1706,37 +1831,52 @@ struct SourceDrag { std::string file, target; float last_scroll = 0; };
 static SourceDrag source_drag;
 static void source_tab_scripts(Ctx& c, const Rect& area) {
     const auto& all = lx_source_status();
+    const auto& subs = lx_source_subscriptions();
     std::vector<const LxSourceView*> good, bad;
     for (const auto& item : all) (item.ok ? good : bad).push_back(&item);
     const bool show_bad = c.model.ui.sources_show_failed;
 
-    const bool compact_head = area.w < 760;
+    const bool compact_head = area.w < 840;
     const float header_extra = compact_head ? 40.0f : 0.0f;
     const Rect head{area.x, area.y, area.w, 176.0f + header_extra};
     c.ui.panel(head, Style().corner(12));
     c.ui.draw_text("第三方音源", {head.x + 20, head.y + 14, 160, 20}, c.th.label, Style().font(14).weight(600));
     std::string stat = std::to_string(good.size()) + " 个已初始化";
+    if (!subs.empty()) stat += " · " + std::to_string(subs.size()) + " 个订阅";
     if (!bad.empty()) stat += " · " + std::to_string(bad.size()) + " 个未加载";
-    const float stat_w = compact_head ? head.w - 150 : head.w - 530;
+    const float stat_w = std::max(40.0f, compact_head ? head.w - 150 : head.w - 570);
     c.ui.muted_text(ellipsize(c.ui, stat, stat_w, 10.5f), {head.x + 130, head.y + 17, stat_w, 18}, Style().font(10.5f));
 
     const float by = head.y + 14 + header_extra;
-    auto source_action = Style().font(11.5f);
-    source_action.disabled = source_task() != LxTask::None;
-    if (c.ui.button("打开目录", {head.right() - 384, by, 84, 26}, Style().ghost().font(11.5f)))
+    const auto task = player::source_task();
+    auto source_action = Style().font(11.0f);
+    source_action.disabled = task != LxTask::None;
+    const float btn_w = area.w < 480 ? 68.0f : 78.0f;
+    const float btn_gap = area.w < 480 ? 4.0f : 6.0f;
+    const float right_edge = head.right() - 16.0f;
+    const float x_reload = right_edge - btn_w;
+    const float x_online = x_reload - btn_gap - btn_w;
+    const float x_sub = x_online - btn_gap - btn_w;
+    const float x_import = x_sub - btn_gap - btn_w;
+    const float x_dir = x_import - btn_gap - btn_w;
+    if (c.ui.button("打开目录", {x_dir, by, btn_w, 26}, Style().ghost().font(11.0f)))
         open_data_directory(lx::default_dir());
-    if (c.ui.button("导入音源", {head.right() - 292, by, 84, 26}, source_action)) lx_import_source();
-    if (c.ui.button("在线获取", {head.right() - 200, by, 84, 26}, source_action)) lx_fetch_online_sources();
-    if (c.ui.button("重新加载", {head.right() - 108, by, 92, 26}, source_action.ghost())) lx_reload_sources();
+    if (c.ui.button("导入音源", {x_import, by, btn_w, 26}, source_action)) lx_import_source();
+    if (c.ui.button("链接订阅", {x_sub, by, btn_w, 26}, Style().primary().font(11.0f))) {
+        c.model.ui.source_sub_open = true;
+        focus_input(c.ui, &c.model.ui.source_sub_url);
+    }
+    if (c.ui.button("在线获取", {x_online, by, btn_w, 26}, source_action)) lx_fetch_online_sources();
+    if (c.ui.button("重新加载", {x_reload, by, btn_w, 26}, source_action.ghost())) lx_reload_sources();
 
     // 初始化只执行本地脚本；是否请求它自己的接口由脚本决定。
-    const auto source_task = player::source_task();
-    const std::string note = source_task == LxTask::Fetch && !source_fetch_progress().empty()
+    const std::string note = (task == LxTask::Fetch || task == LxTask::Subscribe) && !source_fetch_progress().empty()
         ? source_fetch_progress()
         : lx_sources_loading()
         ? std::string("正在初始化音源脚本…（部分脚本会访问自身接口）")
-        : source_task == LxTask::Fetch ? std::string("正在下载并加载音源脚本；本次获取的脚本会恢复到应用中")
-        : source_task == LxTask::Import ? std::string("正在导入所选脚本，移除的源可通过重新导入恢复")
+        : task == LxTask::Subscribe ? std::string("正在拉取并校验订阅音源源码…")
+        : task == LxTask::Fetch ? std::string("正在下载并加载音源脚本；本次获取的脚本会恢复到应用中")
+        : task == LxTask::Import ? std::string("正在导入所选脚本，移除的源可通过重新导入恢复")
         : (source_fetch_summary().empty()
             ? (c.model.ui.settings.source_smart_switch
                 ? std::string("按") + music::source_name(source_order_platform()) + " · " + music::quality_name(c.model.ui.settings.quality) + "排序；五个平台独立检测，不自动删除 JS。"
@@ -1746,15 +1886,22 @@ static void source_tab_scripts(Ctx& c, const Rect& area) {
                     {head.x + 20, head.y + 46 + header_extra, head.w - 40, 18}, Style().font(10.5f));
     c.ui.tooltip({head.x + 20, head.y + 46 + header_extra, head.w - 40, 18}, note);
 
+    if (!subs.empty()) {
+        auto sub_update_style = Style().ghost().font(10.5f);
+        sub_update_style.disabled = task != LxTask::None;
+        if (c.ui.button("更新订阅", {head.right() - 244, head.y + 74 + header_extra, 76, 26}, sub_update_style))
+            lx_update_all_subscriptions();
+    }
     auto check_style = Style().ghost().font(10.5f);
     check_style.disabled = lx_sources_loading() || lx_source_check_busy() || !c.model.ui.settings.lane_enable[0];
     if (c.ui.button("重新检测", {head.right() - 160, head.y + 74 + header_extra, 76, 26}, check_style)) lx_check_sources(true);
     const bool on = lane_toggle(c, music::Lane::JsSource, {head.right() - 62, head.y + 76 + header_extra, 40, 22});
     const auto check_note = on && !source_check_status().empty() ? source_check_status() : on ? std::string("启动时静默测速一轮；之后仅手动重新检测") : std::string("已停用：取流只走自带接口");
-    c.ui.draw_text(ellipsize(c.ui, check_note, head.w - 200, 11),
-                   {head.x + 20, head.y + 78 + header_extra, head.w - 200, 18},
+    const float check_note_w = std::max(40.0f, head.w - (subs.empty() ? 200.0f : 284.0f));
+    c.ui.draw_text(ellipsize(c.ui, check_note, check_note_w, 11),
+                   {head.x + 20, head.y + 78 + header_extra, check_note_w, 18},
                    on ? c.th.label2 : c.th.red, Style().font(11.0f));
-    c.ui.tooltip({head.x + 20, head.y + 78 + header_extra, head.w - 200, 18}, check_note);
+    c.ui.tooltip({head.x + 20, head.y + 78 + header_extra, check_note_w, 18}, check_note);
 
     c.ui.draw_text("音源智能切换", {head.x + 20, head.y + 112 + header_extra, 160, 20}, c.th.label, Style().font(12).weight(600));
     bool smart = c.model.ui.settings.source_smart_switch;
@@ -1773,7 +1920,7 @@ static void source_tab_scripts(Ctx& c, const Rect& area) {
     const int rows = int(good.size()) + (show_bad ? int(bad.size()) : 0);
     if (rows == 0) {
         c.ui.empty_state(good.empty() && bad.empty() ? "还没有音源脚本" : "没有可用的音源脚本",
-                         good.empty() && bad.empty() ? "点「导入音源」选一个 .js，或用「打开目录」把脚本放进去"
+                         good.empty() && bad.empty() ? "点「链接订阅」输入音源源码链接，或点「导入音源」选择本地 .js"
                                                      : ("有 " + std::to_string(bad.size()) + " 个未加载或已移除，点「查看原因」可恢复或查看详情"),
                          {body.x, body.y + 16, body.w, 100});
     } else {
@@ -1804,12 +1951,23 @@ static void source_tab_scripts(Ctx& c, const Rect& area) {
                 if (!source_drag.file.empty() && c.ui.pointer_available() && body.contains(input.mouse.x, input.mouse.y) && row.contains(input.mouse.x, input.mouse.y)) source_drag.target = item.file;
                 if (!source_drag.file.empty() && source_drag.target == item.file) c.ui.fill_rect({row.x, row.y, row.w, 2}, c.th.tint);
             }
-            const float name_w = item.fixed ? std::max(24.0f, text_w - 64) : text_w;
-            c.ui.draw_text(ellipsize(c.ui, item.name, name_w, 12.5f, 600),
+            std::string title = item.name;
+            if (!item.version.empty()) title += " v" + item.version;
+            const float badges_w = (item.fixed ? 62.0f : 0.0f) + (item.subscribed ? 38.0f : 0.0f);
+            const float name_w = std::max(24.0f, text_w - badges_w);
+            c.ui.draw_text(ellipsize(c.ui, title, name_w, 12.5f, 600),
                            {row.x + left, row.y + 8, name_w, 18}, is_good ? c.th.label : c.th.label2,
                            Style().font(12.5f).weight(600));
-            if (item.fixed) c.ui.draw_text("固定使用", {row.x + left + name_w + 6, row.y + 10, 56, 16}, c.th.tint, Style().font(10));
-            c.ui.tooltip({row.x + left, row.y + 8, text_w, 18}, item.name + (item.fixed ? " · 固定使用" : ""));
+            float badge_x = row.x + left + name_w + 6.0f;
+            if (item.subscribed) {
+                c.ui.draw_text("订阅", {badge_x, row.y + 10, 32, 16}, c.th.tint, Style().font(10));
+                badge_x += 36.0f;
+            }
+            if (item.fixed) c.ui.draw_text("固定使用", {badge_x, row.y + 10, 56, 16}, c.th.tint, Style().font(10));
+            std::string name_tip = title;
+            if (item.subscribed) name_tip += " · 订阅源\n" + item.subscription_url;
+            if (item.fixed) name_tip += " · 固定使用";
+            c.ui.tooltip({row.x + left, row.y + 8, text_w, 18}, name_tip);
             if (is_good) {
                 const float cell_w = text_w / 5;
                 for (size_t p = 0; p < item.platforms.size(); ++p) {
@@ -1833,6 +1991,11 @@ static void source_tab_scripts(Ctx& c, const Rect& area) {
                 std::string detail = item.health;
                 if (!item.error.empty()) detail += (detail.empty() ? "" : "\n\n") + item.error;
                 if (detail.empty()) detail = "脚本已加载，样本尚未检测。";
+                if (!item.version.empty()) detail += "\n\n版本：" + item.version;
+                if (item.subscribed) {
+                    detail += "\n订阅链接：" + item.subscription_url;
+                    if (!item.subscription_status.empty()) detail += "\n订阅状态：" + item.subscription_status;
+                }
                 error_details = {true, item.name, detail + "\n\n文件：" + item.file};
             }
             if (c.ui.button(item.removed ? "恢复" : "移除", {actions_x + 132, action_y, 50, 24}, action_style)) {
@@ -1994,27 +2157,117 @@ static void account_card(Ctx& c, int site, const Rect& box) {
         {box.x + 16, box.y + 66, box.w - 32, 16}, error.empty() ? c.th.label3 : c.th.red, Style().font(10.5f));
 }
 static void storage_settings(Ctx& c, float x, float w, float y) {
-    const Rect paths{x, y + 28, w, 144};
+    auto& cfg = c.model.ui.webdav;
+    const float inner_w = std::max(120.0f, w - 32.0f);
+    const Rect dav{x, y + 28, w, 404};
+    settings_group(c, "WebDAV 云同步", dav);
+
+    // 1. 服务器地址
+    float top = dav.y + 14;
+    c.ui.draw_text("服务器地址", {x + 16, top, inner_w, 18}, c.th.label2, Style().font(11));
+    if (c.ui.input(&cfg.url, {x + 16, top + 22, inner_w, 30}, Style().font(11).hint("https://dav.example.com/dav/")))
+        c.model.ui.webdav_dirty = true;
+
+    // 2. 用户名 + 密码
+    top = dav.y + 76;
+    const float col_gap = 12.0f;
+    const float half_w = std::max(60.0f, (inner_w - col_gap) * 0.5f);
+    const float right_x = x + 16 + half_w + col_gap;
+    c.ui.draw_text("用户名", {x + 16, top, half_w, 18}, c.th.label2, Style().font(11));
+    if (c.ui.input(&cfg.username, {x + 16, top + 22, half_w, 30}, Style().font(11).hint("WebDAV 账号（可选）")))
+        c.model.ui.webdav_dirty = true;
+    c.ui.draw_text("密码 / 应用密码", {right_x, top, half_w, 18}, c.th.label2, Style().font(11));
+    const float toggle_pw_w = 48.0f;
+    if (c.ui.input(&cfg.password, {right_x, top + 22, std::max(40.0f, half_w - toggle_pw_w - 6.0f), 30},
+            Style().font(11).secret(!c.model.ui.webdav_show_password).hint("WebDAV 密码")))
+        c.model.ui.webdav_dirty = true;
+    if (c.ui.button(c.model.ui.webdav_show_password ? "隐藏" : "显示",
+            {right_x + half_w - toggle_pw_w, top + 22, toggle_pw_w, 30}, Style().ghost().font(10.5f)))
+        c.model.ui.webdav_show_password = !c.model.ui.webdav_show_password;
+
+    // 3. 远端目录
+    top = dav.y + 138;
+    c.ui.draw_text("远端目录", {x + 16, top, inner_w, 18}, c.th.label2, Style().font(11));
+    if (c.ui.input(&cfg.remote_dir, {x + 16, top + 22, inner_w, 30}, Style().font(11).hint("aino-player（将在目录下保存 sync-bundle.json）")))
+        c.model.ui.webdav_dirty = true;
+
+    settings_rule(c, dav, dav.y + 202);
+
+    // 4. 自动同步与 Cookie 同步选项
+    c.ui.draw_text("启动时自动同步", {x + 16, dav.y + 210, inner_w - 56, 20}, c.th.label, Style().font(12));
+    c.ui.muted_text(ellipsize(c.ui, "启动并加载音源后自动双向合并设置、歌单与订阅", inner_w - 56, 10.5f),
+        {x + 16, dav.y + 231, inner_w - 56, 16}, Style().font(10.5f));
+    if (c.ui.toggle(&cfg.auto_sync_on_start, {x + w - 54, dav.y + 218, 38, 22}))
+        c.model.ui.webdav_dirty = true;
+
+    settings_rule(c, dav, dav.y + 256);
+
+    c.ui.draw_text("同步账号登录 Cookie", {x + 16, dav.y + 264, inner_w - 56, 20}, c.th.label, Style().font(12));
+    c.ui.muted_text(ellipsize(c.ui, "包含网易云 / QQ 登录态，仅建议在私人可信 WebDAV 开启", inner_w - 56, 10.5f),
+        {x + 16, dav.y + 285, inner_w - 56, 16}, Style().font(10.5f));
+    if (c.ui.toggle(&cfg.sync_cookies, {x + w - 54, dav.y + 272, 38, 22}))
+        c.model.ui.webdav_dirty = true;
+
+    settings_rule(c, dav, dav.y + 310);
+
+    // 5. 操作按钮
+    const bool busy = webdav_busy();
+    const float btn_gap = 8.0f;
+    const float btn_w = std::min(96.0f, std::max(64.0f, (inner_w - 3 * btn_gap) * 0.25f));
+    Style act_primary = Style().primary().font(11); act_primary.disabled = busy;
+    Style act = Style().font(11); act.disabled = busy;
+    Style act_ghost = Style().ghost().font(11); act_ghost.disabled = busy;
+    const float btn_y = dav.y + 322;
+    if (c.ui.button(busy ? "同步中…" : "立即同步", {x + 16, btn_y, btn_w, 28}, act_primary)) webdav_sync(false);
+    if (c.ui.button("上传到云端", {x + 16 + (btn_w + btn_gap), btn_y, btn_w, 28}, act)) webdav_upload();
+    if (c.ui.button("从云端拉取", {x + 16 + 2 * (btn_w + btn_gap), btn_y, btn_w, 28}, act)) webdav_download();
+    if (c.ui.button("测试连接", {x + 16 + 3 * (btn_w + btn_gap), btn_y, btn_w, 28}, act_ghost)) webdav_test_connection();
+
+    // 6. 状态栏
+    const auto& progress = webdav_progress();
+    std::string status_text;
+    Color status_color = c.th.label3;
+    if (!progress.empty()) {
+        status_text = progress;
+        status_color = c.th.tint;
+    } else if (!cfg.last_status.empty()) {
+        status_text = cfg.last_sync_at > 0
+            ? ("上次同步 " + lx::sub::format_timestamp(cfg.last_sync_at) + " · " + cfg.last_status)
+            : cfg.last_status;
+        status_color = cfg.last_ok ? c.th.label2 : c.th.red;
+    } else {
+        status_text = "同步范围：设置、快捷键、均衡器、收藏与歌单、在线音源订阅列表。";
+    }
+    c.ui.draw_text(status_text, {x + 16, dav.y + 360, inner_w, 34}, status_color, Style().font(10.5f).wrap_text().top());
+
+    const bool plain_http = music::text::lower_ascii(music::text::trim(cfg.url)).rfind("http://", 0) == 0;
+    c.ui.draw_text(
+        plain_http ? "提示：当前使用明文 HTTP 连接，建议仅用于局域网或改用 HTTPS。"
+                   : "拉取/同步前会自动备份本机歌单；多设备双向同步会自动合并收藏、歌单与订阅。",
+        {x + 2, dav.bottom() + 10, w - 4, 30}, plain_http ? c.th.red : c.th.label3, Style().font(10.5f).wrap_text().top());
+
+    const float base_y = dav.bottom() + 48;
+    const Rect paths{x, base_y + 28, w, 144};
     settings_group(c, "存储位置", paths);
-    auto path_row = [&](const char* name, const std::string& path, float top) {
-        c.ui.draw_text(name, {x + 16, top + 12, w - 112, 20}, c.th.label, Style().font(12));
-        c.ui.muted_text(ellipsize(c.ui, path, w - 112, 10.5f), {x + 16, top + 37, w - 112, 18}, Style().font(10.5f));
-        if (c.ui.button("打开", {x + w - 76, top + 22, 60, 26}, Style().font(11))) open_data_directory(path);
+    auto path_row = [&](const char* name, const std::string& path, float row_top) {
+        c.ui.draw_text(name, {x + 16, row_top + 12, w - 112, 20}, c.th.label, Style().font(12));
+        c.ui.muted_text(ellipsize(c.ui, path, w - 112, 10.5f), {x + 16, row_top + 37, w - 112, 18}, Style().font(10.5f));
+        if (c.ui.button("打开", {x + w - 76, row_top + 22, 60, 26}, Style().font(11))) open_data_directory(path);
     };
     path_row("配置、收藏与歌单", c.model.paths.config, paths.y);
     settings_rule(c, paths, paths.y + 72);
     path_row("播放缓存", c.model.paths.cache, paths.y + 72);
-    const Rect data{x, y + 220, w, 264};
+    const Rect data{x, base_y + 220, w, 264};
     settings_group(c, "管理数据", data);
     const char* names[] = {"账号登录信息", "本地收藏与歌单", "当前播放队列", "播放与封面缓存"};
     const char* details[] = {"退出账号，清除本机保存的 Cookie", "收藏、命名歌单与在线歌单快照", "清除队列及其恢复记录", "保留播放中和其他运行实例的文件"};
     const ClearAction actions[] = {ClearAction::Cookies, ClearAction::Library, ClearAction::Queue, ClearAction::Cache};
     for (int i = 0; i < 4; ++i) {
-        const float top = data.y + i * 66;
-        c.ui.draw_text(names[i], {x + 16, top + 10, w - 112, 20}, c.th.label, Style().font(12));
-        c.ui.muted_text(ellipsize(c.ui, details[i], w - 112, 10.5f), {x + 16, top + 34, w - 112, 18}, Style().font(10.5f));
-        if (c.ui.button("清除…", {x + w - 80, top + 20, 64, 26}, Style().ghost().font(11).color(c.th.red))) c.model.ui.clear_action = actions[i];
-        if (i < 3) settings_rule(c, data, top + 66);
+        const float row_top = data.y + i * 66;
+        c.ui.draw_text(names[i], {x + 16, row_top + 10, w - 112, 20}, c.th.label, Style().font(12));
+        c.ui.muted_text(ellipsize(c.ui, details[i], w - 112, 10.5f), {x + 16, row_top + 34, w - 112, 18}, Style().font(10.5f));
+        if (c.ui.button("清除…", {x + w - 80, row_top + 20, 64, 26}, Style().ghost().font(11).color(c.th.red))) c.model.ui.clear_action = actions[i];
+        if (i < 3) settings_rule(c, data, row_top + 66);
     }
     c.ui.muted_text("清除前会再次确认。已下载的音乐和本地音频文件会保留。", {x + 2, data.bottom() + 12, w - 4, 36}, Style().font(10.5f).wrap_text());
     c.ui.subheading("收藏与歌单备份", {x, data.bottom() + 64, w, 24});
@@ -2186,9 +2439,13 @@ static void tab_downloads(Ctx& c) {
         if (d.missing && c.ui.button("重新定位…", {row.x + 4, row.y + 73, 96, 21}, Style().ghost().font(10))) relocate_download(entry.first);
         if (d.done && !d.publishing) {
             const float by = row.y + 73;
-            if (c.ui.button("播放", {row.x + 4, by, 52, 21}, Style().ghost().font(10))) play_download(entry.first);
-            if (c.ui.button("加入队列", {row.x + 62, by, 70, 21}, Style().ghost().font(10))) play_download(entry.first, true);
-            if (c.ui.button("保存歌单", {row.x + 138, by, 70, 21}, Style().ghost().font(10))) save_download_playlist(entry.first);
+            if (c.ui.button("播放", {row.x + 4, by, 52, 21}, Style().ghost().font(10))) { c.ui.set_focus(nullptr); play_download(entry.first); }
+            if (c.ui.button("加入队列", {row.x + 62, by, 70, 21}, Style().ghost().font(10))) { c.ui.set_focus(nullptr); play_download(entry.first, true); }
+            if (c.ui.button("保存歌单", {row.x + 138, by, 70, 21}, Style().ghost().font(10))) { c.ui.set_focus(nullptr); save_download_playlist(entry.first); }
+            if (c.ui.item("", "", "", row, Style().corner(6))) {
+                c.ui.set_focus(nullptr);
+                if (row_clicks.consume_double_click("dl:" + entry.first)) play_download(entry.first);
+            }
         }
         const float tw = std::max(20.0f, row.w - 100);
         c.ui.draw_text(ellipsize(c.ui, d.name, tw, 12), {row.x + 4, row.y + 9, tw, 20}, c.th.label, Style().font(12));
@@ -2235,8 +2492,12 @@ static void tab_recent(Ctx& c) {
         const float tx = row.x + 66, tw = std::max(20.0f, row.w - 80);
         c.ui.draw_text(ellipsize(c.ui, track.title, tw, 12.5f), {tx, row.y + 10, tw, 20}, c.th.label, Style().font(12.5f));
         c.ui.draw_text(ellipsize(c.ui, track.artist + " · " + track.album, tw, 10.5f), {tx, row.y + 34, tw, 18}, c.th.label2, Style().font(10.5f));
-        if (play || (clicked && c.ui.input().double_click)) recent_play(size_t(index));
-        else if (clicked) select_song(c, track_uid(track));
+        if (play) { c.ui.set_focus(nullptr); recent_play(size_t(index)); }
+        else if (clicked) {
+            const std::string row_key = "rc:" + std::to_string(index) + ":" + track_uid(track);
+            if (row_clicks.consume_double_click(row_key)) { c.ui.set_focus(nullptr); recent_play(size_t(index)); }
+            else select_song(c, track_uid(track));
+        }
     });
 }
 static void floating_lyrics_settings(Ctx& c, float x, float w, float y) {
@@ -2440,24 +2701,81 @@ static void audio_effects_settings(Ctx& c, float x, float w, float y) {
     if (changed) set_equalizer(settings);
     c.ui.muted_text("自动预留提升频段所需的音量余量，减少失真。均衡器默认关闭，设置保存在本机。", {x + 2, y + 638, w - 4, 48}, Style().font(11).wrap_text().top());
 }
-static float shortcuts_content_height(float w) { return w < 500 ? 612.0f : 430.0f; }
+static float shortcuts_content_height(float w) { return w < 500 ? 1230.0f : 790.0f; }
 static void shortcuts_settings(Ctx& c, const Rect& area) {
     auto& state = c.model.ui;
     const bool compact = area.w < 500;
-    const float info_h = compact ? 110.0f : 76.0f;
-    c.ui.draw_text("Ctrl+K 快速查找 · Ctrl+F 筛选 · Ctrl+O 打开音乐 · Ctrl+Z 撤销\n应用内：Space 播放/暂停，↑↓ 音量，←→ 快退/快进 5 秒，音量条上滚轮调节。\n列表：↑↓ / Home / End 移动，Shift 连选，Ctrl+A 全选当前结果，Enter 播放，Delete 移除；Esc 取消选择或关闭面板。输入框内保留系统文字编辑快捷键，搜索框 Enter 直接搜索。", {area.x, area.y, area.w - 16, info_h}, c.th.label2, Style().font(11).wrap_text().top());
-    bool changed = c.ui.checkbox(&state.shortcuts.enabled, "启用全局快捷键",
-                                 {area.x, area.y + info_h + 10, area.w - 16, 28}, Style().font(12));
+    const float info_h = compact ? 116.0f : 78.0f;
+    c.ui.draw_text("快速查找：Ctrl+K · 跳转搜索：" + fg_shortcut_label(state.fg_shortcuts, 7) + " · 筛选：Ctrl+F · 打开：Ctrl+O · 撤销：Ctrl+Z\n"
+                   "列表：单击选中，双击或 Enter 直接播放，↑↓/Home/End 移动，Shift 连选，Ctrl+A 全选，Delete 移除，Esc 取消。\n"
+                   "输入框内保留系统文字编辑与输入法快捷键，搜索框按 Enter 直接搜索。",
+                   {area.x, area.y, area.w - 16, info_h}, c.th.label2, Style().font(11).wrap_text().top());
+
+    const float row_h = compact ? 72.0f : 40.0f;
+    bool changed = false;
+
+    // ---- 前台快捷键（应用内） ----
+    const float fg_head_y = area.y + info_h + 10;
+    changed |= c.ui.checkbox(&state.fg_shortcuts.enabled, "启用前台快捷键（应用内生效）",
+                             {area.x, fg_head_y, std::max(120.0f, area.w - 130), 28}, Style().font(12));
+    if (c.ui.button("恢复默认", {area.right() - 112, fg_head_y, 96, 28}, Style().ghost().font(11))) {
+        state.fg_shortcuts = {};
+        changed = true;
+    }
+    const char* fg_actions[8] = {"播放 / 暂停", "上一首", "下一首", "音量增加", "音量减小", "快退 5 秒", "快进 5 秒", "快速搜索"};
+    const float fg_rows_y = fg_head_y + 38;
+    for (int i = 0; i < 8; ++i) {
+        const float y = fg_rows_y + float(i) * row_h;
+        c.ui.draw_text(fg_actions[i], {area.x, y, 106, 28}, c.th.label, Style().font(11));
+        const float controls_x = compact ? area.x : area.x + 110;
+        const float controls_y = y + (compact ? 28 : 0);
+        const float controls_w = area.right() - controls_x - 16;
+        const float modifier_w = (controls_w - 10) * 0.48f;
+        changed |= c.ui.combobox(fg_shortcut_modifiers(), &state.fg_shortcuts.modifiers[size_t(i)],
+                                 {controls_x, controls_y, modifier_w, 28}, Style().font(11));
+        changed |= c.ui.combobox(fg_shortcut_keys(), &state.fg_shortcuts.keys[size_t(i)],
+                                 {controls_x + modifier_w + 10, controls_y, controls_w - modifier_w - 10, 28}, Style().font(11));
+    }
+    bool fg_conflict = false;
+    const int fg_disabled_key = int(fg_shortcut_keys().size()) - 1;
+    if (state.fg_shortcuts.enabled) {
+        for (int i = 0; i < 8 && !fg_conflict; ++i) {
+            if (state.fg_shortcuts.keys[size_t(i)] == fg_disabled_key) continue;
+            for (int j = i + 1; j < 8; ++j) {
+                if (state.fg_shortcuts.keys[size_t(j)] == fg_disabled_key) continue;
+                if (state.fg_shortcuts.keys[size_t(i)] == state.fg_shortcuts.keys[size_t(j)] &&
+                    state.fg_shortcuts.modifiers[size_t(i)] == state.fg_shortcuts.modifiers[size_t(j)]) {
+                    fg_conflict = true;
+                    break;
+                }
+            }
+        }
+    }
+    const float fg_note_y = fg_rows_y + 8 * row_h + 4;
+    c.ui.draw_text(fg_conflict ? "提示：部分前台快捷键组合重复，可能只有前一项生效。"
+                               : "带修饰键的「快速搜索」（如 Ctrl+S）在任意页面均可直接跳转并聚焦搜索框。",
+                   {area.x, fg_note_y, area.w - 16, 22}, fg_conflict ? c.th.red : c.th.label3, Style().font(10.5f));
+
+    const float sep_y = fg_note_y + 30;
+    c.ui.fill_rect({area.x, sep_y, area.w - 16, 1}, c.th.separator);
+
+    // ---- 全局快捷键（后台生效） ----
+    const float global_head_y = sep_y + 14;
+    changed |= c.ui.checkbox(&state.shortcuts.enabled, "启用全局快捷键（后台生效）",
+                             {area.x, global_head_y, std::max(120.0f, area.w - 130), 28}, Style().font(12));
 #ifdef AINO_DESKTOP_WAYLAND
     c.ui.tooltip(
-        {area.x, area.y + info_h + 10, area.w - 16, 28},
+        {area.x, global_head_y, std::max(120.0f, area.w - 130), 28},
         "由桌面 Portal 授权和分配快捷键；实际组合键以桌面确认结果为准。不支持该 Portal 时仍可使用系统媒体控制。");
 #endif
+    if (c.ui.button("恢复默认", {area.right() - 112, global_head_y, 96, 28}, Style().ghost().font(11))) {
+        state.shortcuts = {};
+        changed = true;
+    }
     const char* actions[] = {"播放 / 暂停", "上一首", "下一首", "悬浮歌词"};
-    const float row_h = compact ? 72.0f : 44.0f;
-    const float rows_y = area.y + info_h + 52;
+    const float rows_y = global_head_y + 38;
     for (int i = 0; i < 4; ++i) {
-        const float y = rows_y + i * row_h;
+        const float y = rows_y + float(i) * row_h;
         c.ui.draw_text(actions[i], {area.x, y, 106, 28}, c.th.label, Style().font(11));
         const float controls_x = compact ? area.x : area.x + 110;
         const float controls_y = y + (compact ? 28 : 0);
@@ -2466,12 +2784,11 @@ static void shortcuts_settings(Ctx& c, const Rect& area) {
         changed |= c.ui.combobox(platform::shortcut_modifiers(), &state.shortcuts.modifiers[size_t(i)], {controls_x, controls_y, modifier_w, 28}, Style().font(11));
         changed |= c.ui.combobox(platform::shortcut_keys(), &state.shortcuts.keys[size_t(i)], {controls_x + modifier_w + 10, controls_y, controls_w - modifier_w - 10, 28}, Style().font(11));
     }
-    const float reset_y = rows_y + 4 * row_h + 8;
-    if (c.ui.button("恢复默认", {area.x, reset_y, 96, 28}, Style().font(11))) { state.shortcuts = {}; changed = true; }
     if (changed) { state.config_dirty = true; state.shortcut_error.clear(); }
+    const float detail_y = rows_y + 4 * row_h + 8;
     const auto detail = !state.shortcut_error.empty() ? state.shortcut_error : !state.shortcut_status.empty() ? state.shortcut_status :
         "若组合键被占用会在这里提示。Wayland 需要桌面 Portal 授权，实际组合键以桌面确认结果为准。";
-    c.ui.draw_text(detail, {area.x, reset_y + 42, area.w - 16, compact ? 100.0f : 64.0f}, state.shortcut_error.empty() ? c.th.label2 : c.th.red, Style().font(11).wrap_text().top());
+    c.ui.draw_text(detail, {area.x, detail_y, area.w - 16, compact ? 96.0f : 60.0f}, state.shortcut_error.empty() ? c.th.label2 : c.th.red, Style().font(11).wrap_text().top());
 }
 static void tab_settings(Ctx& c) {
     const float available = c.W - kSidebar - right_panel_width(c);
@@ -2489,7 +2806,7 @@ static void tab_settings(Ctx& c) {
         c.model.ui.update_settings = c.model.ui.overlay_settings = c.model.ui.audio_effects_open = false;
         if (selected == 4) list_backups();
     }
-    const float content_height = selected == 6 ? shortcuts_content_height(w) : selected == 4 ? 1070.0f : selected == 5 ? 510.0f : selected == 3 ? 500.0f : selected == 2 ? (c.model.ui.audio_effects_open ? 720.0f : 1210.0f) : selected == 1 ? 360.0f : c.model.ui.overlay_settings ? 1090.0f : c.model.ui.update_settings ? 454.0f + update_notes(c, x, w, 0, false) : 814.0f;
+    const float content_height = selected == 6 ? shortcuts_content_height(w) : selected == 4 ? 1560.0f : selected == 5 ? 510.0f : selected == 3 ? 500.0f : selected == 2 ? (c.model.ui.audio_effects_open ? 720.0f : 1210.0f) : selected == 1 ? 360.0f : c.model.ui.overlay_settings ? 1090.0f : c.model.ui.update_settings ? 454.0f + update_notes(c, x, w, 0, false) : 814.0f;
     const Rect viewport{x - focus_padding, 132, w + 2 * focus_padding, c.bar_y - 148};
     const int page = selected == 0 ? (c.model.ui.overlay_settings ? 10 : c.model.ui.update_settings ? 11 : 0)
         : selected == 2 && c.model.ui.audio_effects_open ? 12 : selected;
@@ -2712,12 +3029,12 @@ static void player_bar(Ctx& c) {
     const Rect mode{26, cy - 15, 30, 30}, prev{70, cy - 16, 32, 32};
     const Rect play{111, cy - 20, 40, 40}, next{160, cy - 16, 32, 32}, timer{204, cy - 15, 30, 30};
     playback_options(c, mode, timer);
-    if (c.ui.icon_button("", prev, Style().ghost())) play_step(-1);
+    if (c.ui.icon_button("", prev, Style().ghost())) { c.ui.set_focus(nullptr); play_step(-1); }
     c.ui.system_icon(SystemIcon::PreviousTrack, prev.center(20, 20), c.th.label2);
-    if (c.ui.icon_button("", play, Style().ghost().corner(20))) toggle_pause();
+    if (c.ui.icon_button("", play, Style().ghost().corner(20))) { c.ui.set_focus(nullptr); toggle_pause(); }
     if (busy && !c.s.pending_paused) c.ui.spinner(play.center(19, 19));
     else c.ui.system_icon(playing ? SystemIcon::Pause : SystemIcon::Play, play.center(23, 23), c.th.label);
-    if (c.ui.icon_button("", next, Style().ghost())) play_step(1);
+    if (c.ui.icon_button("", next, Style().ghost())) { c.ui.set_focus(nullptr); play_step(1); }
     c.ui.system_icon(SystemIcon::NextTrack, next.center(20, 20), c.th.label2);
     c.ui.tooltip(prev, "上一首"); c.ui.tooltip(play, playing || (busy && !c.s.pending_paused) ? "暂停" : "播放"); c.ui.tooltip(next, "下一首");
     const bool timed = c.model.ui.sleep_after_track || c.model.ui.sleep_deadline;
@@ -3129,6 +3446,115 @@ static void artist_chooser_dialog(Ctx& c) {
     if (picked >= 0) { artist_chooser.open = false; open_track_artist(artist_chooser.track, picked); }
 }
 
+static void source_subscription_dialog(Ctx& c) {
+    auto& state = c.model.ui;
+    const Rect box = Rect::centered(c.W / 2, c.H / 2,
+        std::min(680.0f, c.W - 40.0f), std::min(560.0f, c.H - 44.0f));
+    c.ui.dialog("在线音源链接与订阅", "输入音源 JS 源码链接直接导入；加入订阅后支持一键更新", &state.source_sub_open, box);
+    if (!state.source_sub_open) return;
+
+    const auto task = player::source_task();
+    const bool busy = task != LxTask::None;
+
+    const Rect url_box{box.x + 20, box.y + 84, box.w - 148, 32};
+    c.ui.input(&state.source_sub_url, url_box, Style().font(11.5f).hint("输入音源源码链接，例如 https://m-api.ceseet.me/script"));
+    auto import_btn = Style().primary().font(11.5f);
+    import_btn.disabled = busy || lx::sub::trim_ascii(state.source_sub_url).empty();
+    const bool enter = input_enter_pressed(c.ui, &state.source_sub_url);
+    if (c.ui.button(task == LxTask::Subscribe ? "拉取中…" : "拉取并导入",
+                    {box.right() - 120, box.y + 84, 100, 32}, import_btn) ||
+        (enter && !import_btn.disabled)) {
+        lx_import_source_url(state.source_sub_url, state.source_sub_save);
+    }
+
+    c.ui.checkbox(&state.source_sub_save, "加入订阅列表（支持后续更新）",
+                  {box.x + 20, box.y + 124, 236, 24}, Style().font(11));
+    bool auto_update = lx_subscriptions_auto_update();
+    if (c.ui.checkbox(&auto_update, "启动时自动更新订阅",
+                      {box.x + 268, box.y + 124, 190, 24}, Style().font(11))) {
+        lx_set_subscriptions_auto_update(auto_update);
+    }
+
+    const std::string status_line = (task == LxTask::Subscribe && !source_fetch_progress().empty())
+        ? source_fetch_progress()
+        : (!source_fetch_summary().empty()
+            ? source_fetch_summary()
+            : std::string("支持返回 LX 音源 JS 的 http/https 链接（含无 .js 后缀接口），支持 ETag 增量更新"));
+    const Rect status_rect{box.x + 20, box.y + 154, box.w - 40, 18};
+    c.ui.muted_text(ellipsize(c.ui, status_line, status_rect.w, 10.5f), status_rect, Style().font(10.5f));
+    c.ui.tooltip(status_rect, status_line);
+
+    c.ui.fill_rect({box.x + 20, box.y + 178, box.w - 40, 1}, c.th.separator);
+
+    const auto& subs = lx_source_subscriptions();
+    c.ui.draw_text("已订阅音源（" + std::to_string(subs.size()) + "）",
+                   {box.x + 20, box.y + 190, box.w - 150, 22}, c.th.label, Style().font(12.5f).weight(600));
+    auto update_all_style = Style().font(11);
+    update_all_style.disabled = busy || subs.empty();
+    if (c.ui.button("全部更新", {box.right() - 108, box.y + 186, 88, 26}, update_all_style)) {
+        lx_update_all_subscriptions();
+    }
+
+    const Rect list_area{box.x + 20, box.y + 220, box.w - 40, std::max(40.0f, box.h - 278)};
+    if (subs.empty()) {
+        c.ui.empty_state("暂无已订阅音源",
+                         "在上方粘贴音源源码链接并勾选「加入订阅列表」，即可在此管理与一键更新",
+                         {list_area.x, list_area.y + 12, list_area.w, std::min(120.0f, list_area.h)});
+    } else {
+        std::string update_id, remove_id, copy_url;
+        c.ui.scroll(list_area, int(subs.size()), 72.0f, [&](int i, const Rect& row) {
+            const auto& sub = subs[size_t(i)];
+            const Rect card{row.x, row.y + 2, row.w, row.h - 6};
+            c.ui.fill_rect(card, c.th.fill3.scaled_alpha(0.55f), 8.0f);
+            const float right_actions = 178.0f;
+            const float text_w = std::max(40.0f, card.w - right_actions - 24.0f);
+
+            std::string heading = sub.name.empty() ? sub.file : sub.name;
+            if (!sub.version.empty()) heading += " v" + sub.version;
+            const std::string badge = sub.last_status.empty() ? std::string() : sub.last_status;
+            const float badge_w = badge.empty() ? 0.0f : std::min(140.0f, c.ui.text_width(badge, 10.0f) + 8.0f);
+            const float title_w = std::max(30.0f, text_w - badge_w - (badge.empty() ? 0.0f : 8.0f));
+            c.ui.draw_text(ellipsize(c.ui, heading, title_w, 12.0f, 600),
+                           {card.x + 12, card.y + 8, title_w, 18}, c.th.label, Style().font(12.0f).weight(600));
+            if (!badge.empty()) {
+                c.ui.draw_text(ellipsize(c.ui, badge, badge_w, 10.0f),
+                               {card.x + 12 + title_w + 8, card.y + 10, badge_w, 16},
+                               sub.last_ok ? c.th.tint : c.th.red, Style().font(10.0f));
+            }
+            c.ui.muted_text(ellipsize(c.ui, sub.url, text_w, 10.5f),
+                            {card.x + 12, card.y + 28, text_w, 16}, Style().font(10.5f));
+            const std::string meta = "更新于 " + lx::sub::format_timestamp(sub.updated_at) + " · " + sub.file;
+            c.ui.draw_text(ellipsize(c.ui, meta, text_w, 10.0f),
+                           {card.x + 12, card.y + 46, text_w, 14}, c.th.label3, Style().font(10.0f));
+
+            std::string tip = heading + "\n链接：" + sub.url + "\n文件：" + sub.file +
+                "\n更新于：" + lx::sub::format_timestamp(sub.updated_at);
+            if (!sub.author.empty()) tip += "\n作者：" + sub.author;
+            if (!sub.description.empty()) tip += "\n说明：" + sub.description;
+            if (!sub.last_status.empty()) tip += "\n状态：" + sub.last_status;
+            c.ui.tooltip({card.x + 8, card.y + 4, text_w + 8, card.h - 8}, tip);
+
+            const float ay = card.y + (card.h - 24.0f) * 0.5f;
+            auto row_btn = Style().ghost().font(10.5f);
+            auto upd_btn = row_btn;
+            upd_btn.disabled = busy;
+            if (c.ui.button("更新", {card.right() - 170, ay, 50, 24}, upd_btn)) update_id = sub.id;
+            if (c.ui.button("复制", {card.right() - 114, ay, 50, 24}, row_btn)) copy_url = sub.url;
+            if (c.ui.button("退订", {card.right() - 58, ay, 50, 24}, row_btn)) remove_id = sub.id;
+        });
+        if (!update_id.empty()) lx_update_subscription(update_id);
+        if (!copy_url.empty()) { c.ui.set_clipboard(copy_url); toast("已复制订阅链接"); }
+        if (!remove_id.empty()) lx_remove_subscription(remove_id);
+    }
+
+    const float foot_y = box.bottom() - 44.0f;
+    c.ui.muted_text(ellipsize(c.ui, "退订会保留本地 .js 脚本；如需停用请在音源列表移除", box.w - 130, 10.0f),
+                    {box.x + 20, foot_y + 6, box.w - 130, 18}, Style().font(10.0f));
+    if (c.ui.button("关闭", {box.right() - 100, foot_y, 80, 28}, Style().ghost().font(11))) {
+        state.source_sub_open = false;
+    }
+}
+
 static void playback_source_dialog(Ctx& c) {
     auto& state = playback_source_chooser;
     if (!state.open) return;
@@ -3228,7 +3654,7 @@ static void lyric_match_dialog(Ctx& c) {
     if (state.lyric_match_uid != c.s.now_uid) { state.lyric_match_open = false; return; }
     c.ui.search_field(&state.lyric_match_query, {box.x + 20, box.y + 84, box.w - 124, 30}, Style().font(11));
     auto search = Style().font(11); search.disabled = state.lyric_match_loading;
-    const bool enter = c.ui.pointer_available() && c.ui.focused_id() == &state.lyric_match_query && c.ui.input().key_pressed[KEY_ENTER];
+    const bool enter = input_enter_pressed(c.ui, &state.lyric_match_query);
     if (c.ui.button("搜索", {box.right() - 96, box.y + 84, 76, 30}, search) || (enter && !state.lyric_match_loading)) search_lyric_matches();
     if (!state.lyric_match_error.empty()) {
         const Rect error{box.x + 20, box.y + 120, box.w - 40, 24};
@@ -3324,13 +3750,13 @@ static void quick_search_dialog(Ctx& c) {
     const Rect list{box.x + 20, box.y + 128, box.w - 40, box.h - 190};
     if (!state.quick_loading && results.empty()) c.ui.empty_state("没有找到本地匹配项", "可调整关键词，或使用下方按钮搜索在线歌曲与歌单", {list.x, list.y + 30, list.w, 110});
     int reveal = -1;
-    if (!state.quick_loading && !results.empty() && c.ui.focused_id() == &state.quick_query) {
+    if (!state.quick_loading && !results.empty() && input_focused(c.ui, &state.quick_query)) {
         const auto& input = c.ui.input();
         if (input.key_hit(KEY_DOWN) || input.key_hit(KEY_UP)) {
             cursor = std::clamp(cursor + (input.key_hit(KEY_DOWN) ? 1 : -1), 0, int(results.size()) - 1);
             reveal = cursor;
         }
-        if (input.key_pressed[KEY_ENTER] && !input.ctrl_of(KEY_ENTER)) chosen = cursor;
+        if (input.key_pressed[KEY_ENTER] && !input.ctrl_of(KEY_ENTER) && (!c.ui.impl || c.ui.impl->ime_comp.empty())) chosen = cursor;
     }
     auto scroll = c.ui.scroll(list, float(results.size()) * 48);
     if (state.quick_scroll_to_top) { scroll.to(0); state.quick_scroll_to_top = false; }
@@ -3348,18 +3774,19 @@ static void quick_search_dialog(Ctx& c) {
         else play_track(item.track);
         return;
     }
-    const auto online = [&] { state.query = state.quick_query; state.tab = 0; state.quick_open = false; c.ui.set_focus(&state.query); if (state.search_kind) search_playlists(); else start_search(); };
+    const auto online = [&] { state.query = state.quick_query; state.tab = 0; state.quick_open = false; focus_input(c.ui, &state.query); if (state.search_kind) search_playlists(); else start_search(); };
     if (c.ui.button("搜索在线歌曲", {box.x + 20, box.bottom() - 46, 132, 30}, Style().primary().font(11))) { state.search_kind = 0; online(); }
     if (c.ui.button("搜索在线歌单", {box.x + 164, box.bottom() - 46, 132, 30}, Style().font(11))) { state.search_kind = 1; online(); }
-    if (c.ui.focused_id() == &state.quick_query && c.ui.input().key_pressed[KEY_ENTER] && ((!state.quick_loading && results.empty()) || c.ui.input().ctrl_of(KEY_ENTER))) { state.search_kind = 0; online(); }
+    if (input_focused(c.ui, &state.quick_query) && (!c.ui.impl || c.ui.impl->ime_comp.empty()) && c.ui.input().key_pressed[KEY_ENTER] && ((!state.quick_loading && results.empty()) || c.ui.input().ctrl_of(KEY_ENTER))) { state.search_kind = 0; online(); }
 }
 
 static void compose(aino::Ui& ui, Ctx& c) {
     row_selection = nullptr;
+    row_clicks.begin_frame(ui.raw_input());
     static std::string previous_scope;
     const auto current_scope = std::to_string(c.model.ui.tab) + "/" + c.model.playlist.playlist.key + "/" + c.model.playlist.catalog.id + (c.model.ui.queue_open ? "/queue" : "");
     if (previous_scope != current_scope) { focused_selection = nullptr; c.model.ui.keyboard_list_target.clear(); previous_scope = current_scope; }
-    const bool modal = c.model.ui.close_dialog || artist_chooser.open || playback_source_chooser.open || error_details.open || c.model.ui.notifications_open || c.model.ui.restore_preview_open || c.model.ui.lyric_match_open || c.model.ui.shortcuts_open || c.model.ui.playlist_add_open || !c.model.ui.remove_playlist_key.empty() || c.model.ui.clear_action != ClearAction::None;
+    const bool modal = c.model.ui.close_dialog || artist_chooser.open || playback_source_chooser.open || error_details.open || c.model.ui.notifications_open || c.model.ui.restore_preview_open || c.model.ui.lyric_match_open || c.model.ui.shortcuts_open || c.model.ui.playlist_add_open || c.model.ui.source_sub_open || !c.model.ui.remove_playlist_key.empty() || c.model.ui.clear_action != ClearAction::None;
     // 浮层在本帧关闭、或按钮在本帧清掉焦点时，不能把同一批按键再交给播放快捷键。
     const bool had_focus_at_start = ui.focused_id() != nullptr;
     const bool shortcuts_blocked_at_start = modal || c.model.ui.quick_open || song_menu.active ||
@@ -3367,12 +3794,24 @@ static void compose(aino::Ui& ui, Ctx& c) {
     const bool escape_focus = !modal && !c.model.ui.quick_open && ui.input().key_pressed[KEY_ESC] && ui.focused_id();
     list_keyboard_blocked = modal || c.model.ui.quick_open || song_menu.active || escape_focus;
     if (escape_focus) ui.set_focus(nullptr);
+    // 前台快速搜索快捷键（默认 Ctrl+S）：直接跳转到「在线搜索」并聚焦搜索框。
+    {
+        const int search_mod = std::clamp(c.model.ui.fg_shortcuts.modifiers[7], 0, 4);
+        const bool allow_search_jump = !modal && !song_menu.active &&
+            (search_mod != 0 || (!had_focus_at_start && !c.model.ui.quick_open));
+        if (allow_search_jump && fg_shortcut_triggered(ui.input(), c.model.ui.fg_shortcuts, 7)) {
+            c.model.ui.quick_open = false;
+            c.model.ui.tab = 0;
+            focus_input(ui, &c.model.ui.query);
+            ui.request_animation_frame();
+        }
+    }
     if (!modal && !song_menu.active && ui.input().ctrl_of('K')) {
         c.model.ui.quick_open = true; c.model.ui.quick_cursor = 0; c.model.ui.quick_scroll_to_top = true;
-        ui.set_focus(&c.model.ui.quick_query);
+        focus_input(ui, &c.model.ui.quick_query);
     }
     if (!modal && !c.model.ui.quick_open && !song_menu.active) {
-        if (ui.input().ctrl_of('F')) { if (c.model.ui.tab == 3 && c.model.playlist.open) ui.set_focus(&c.model.ui.playlist_filter); else { c.model.ui.tab = 0; ui.set_focus(&c.model.ui.query); } }
+        if (ui.input().ctrl_of('F')) { if (c.model.ui.tab == 3 && c.model.playlist.open) focus_input(ui, &c.model.ui.playlist_filter); else { c.model.ui.tab = 0; focus_input(ui, &c.model.ui.query); } }
         if (!ui.focused_id() && ui.input().ctrl_of('Z')) undo_last_action();
         if (!ui.focused_id() && ui.input().key_pressed[KEY_F1]) c.model.ui.shortcuts_open = true;
         if (!escape_focus && !ui.focused_id() && ui.input().key_pressed[KEY_ESC] && (!focused_selection || focused_selection->ids.empty())) {
@@ -3405,6 +3844,7 @@ static void compose(aino::Ui& ui, Ctx& c) {
     else if (c.model.ui.lyric_match_open) lyric_match_dialog(c);
     else if (c.model.ui.restore_preview_open && !error_details.open) restore_preview_dialog(c);
     else if (playback_source_chooser.open) playback_source_dialog(c);
+    else if (c.model.ui.source_sub_open && !error_details.open) source_subscription_dialog(c);
     else if (c.model.ui.playlist_add_open) playlist_add_dialog(c);
     else if (c.model.ui.quick_open) quick_search_dialog(c);
     else if (c.model.ui.shortcuts_open) shortcuts_dialog(c);
@@ -3417,29 +3857,36 @@ static void compose(aino::Ui& ui, Ctx& c) {
     // 这里的 focused_id() 会阻止空格同时切换播放。
     if (!shortcuts_blocked_at_start && !song_menu.active && !ui.focused_id()) {
         const auto& keys = ui.input();
-        const auto plain = [&](int key) {
-            return !keys.key_ctrl[key] && !keys.key_shift[key] && !keys.key_alt[key] && !keys.key_super[key];
-        };
+        const auto& fg = c.model.ui.fg_shortcuts;
         const bool list_owns_vertical = focused_selection && !focused_selection->order.empty();
         bool handled = false;
-        if (keys.key_pressed[KEY_SPACE] && plain(KEY_SPACE)) {
+        if (fg_shortcut_triggered(keys, fg, 0, false)) {
             toggle_pause(); handled = true;
         }
-        if (!list_owns_vertical && keys.key_hit(KEY_UP) && plain(KEY_UP)) {
+        if (!handled && fg_shortcut_triggered(keys, fg, 1, false)) {
+            play_step(-1); handled = true;
+        }
+        if (!handled && fg_shortcut_triggered(keys, fg, 2, false)) {
+            play_step(1); handled = true;
+        }
+        const bool vol_up_plain_arrow = fg.modifiers[3] == 0 && (fg.keys[3] == 1 || fg.keys[3] == 2);
+        if (!handled && !(list_owns_vertical && vol_up_plain_arrow) && fg_shortcut_triggered(keys, fg, 3, true)) {
             set_volume(c.model.ui.volume + 5.0f); handled = true;
         }
-        if (!list_owns_vertical && keys.key_hit(KEY_DOWN) && plain(KEY_DOWN)) {
+        const bool vol_dn_plain_arrow = fg.modifiers[4] == 0 && (fg.keys[4] == 1 || fg.keys[4] == 2);
+        if (!handled && !(list_owns_vertical && vol_dn_plain_arrow) && fg_shortcut_triggered(keys, fg, 4, true)) {
             set_volume(c.model.ui.volume - 5.0f); handled = true;
         }
         const bool can_seek = !c.model.playback.now_uid.empty() && c.model.ui.dur_ms > 0;
-        if (can_seek && keys.key_hit(KEY_LEFT) && plain(KEY_LEFT)) {
+        if (!handled && can_seek && fg_shortcut_triggered(keys, fg, 5, true)) {
             seek_playback(int(c.model.ui.pos_ms) - 5000); handled = true;
         }
-        if (can_seek && keys.key_hit(KEY_RIGHT) && plain(KEY_RIGHT)) {
+        if (!handled && can_seek && fg_shortcut_triggered(keys, fg, 6, true)) {
             seek_playback(int(c.model.ui.pos_ms) + 5000); handled = true;
         }
         if (handled) ui.request_animation_frame();
     }
+    row_clicks.end_frame(ui.raw_input());
     if (!c.model.ui.queue_open) { queue_viewport.visible = false; queue_drag = {}; }
 }
 
