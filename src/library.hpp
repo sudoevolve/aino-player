@@ -289,7 +289,7 @@ inline Playlist scan_folder(const std::string& input, bool recursive, std::strin
         if (ec) { error = "无法读取文件大小，原歌单保留：" + path; return out; }
         const auto time = platform::fs::last_write_time(file, ec);
         if (ec) { error = "无法读取文件时间，原歌单保留：" + path; return out; }
-        Playlist::FileStamp stamp{size, std::to_string(time.time_since_epoch().count())};
+        Playlist::FileStamp stamp{size, std::to_string(static_cast<long long>(time.time_since_epoch().count()))};
         const auto found = old.find(path);
         const auto cached = previous ? previous->files.find(path) : out.files.end();
         out.files.emplace(path, stamp);

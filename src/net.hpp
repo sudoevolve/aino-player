@@ -663,6 +663,8 @@ inline bool download(const std::string& url, const std::string& path,
 
 }  // namespace net
 
+#elif defined(__ANDROID__)
+#include "net_android.hpp"
 #else
 #include "net_curl.hpp"
 #endif
