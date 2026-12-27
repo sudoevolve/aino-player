@@ -34,6 +34,7 @@ struct Profile {
     std::string nickname;
     std::vector<Playlist> playlists;
     std::string error;
+    bool needs_login = false;
     bool ok() const { return error.empty(); }
 };
 
@@ -73,29 +74,42 @@ inline std::string join_artists(const js::Value& arr) {
 inline Profile fetch_profile(const std::string& cookie, const std::string& uid_hint, int timeout_ms = 10000) {
     Profile p;
     if (cookie.empty()) {
-        p.error = "未登录";
+        p.needs_login = true; p.error = "请先连接账号";
         return p;
     }
     if (cookie_value(cookie, "MUSIC_U").empty()) {
-        p.error = "Cookie 里没有 MUSIC_U（登录态不完整，重新登录一次）";
+        p.needs_login = true; p.error = "登录信息不完整，请重新连接";
         return p;
     }
 
     // 账号接口顺带给出 userId 和昵称，省得从 cookie 里猜
     const net::Response acc = net::get("https://music.163.com/api/nuser/account/get", ne_headers(cookie), timeout_ms);
+    if (!acc.ok() && (uid_hint.empty() || acc.status == 401)) {
+        p.needs_login = acc.status == 401;
+        p.error = p.needs_login ? "登录信息已失效，请重新连接" : acc.status <= 0 ?
+            "连接失败，请检查网络后重试" : "暂时无法读取账号（HTTP " + std::to_string(acc.status) + "），请稍后重试";
+        return p;
+    }
     if (acc.ok()) {
         js::Value root;
-        if (js::parse(acc.body, root, true)) {
-            const js::Value& profile = root["profile"];
-            // 匿名请求也是 code 200，只是 profile 为 null —— 这才是"cookie 过期"的真实表现
-            if (profile.is_null()) {
-                p.error = "登录态已失效（重新登录一次）";
-                return p;
-            }
-            p.uid = std::to_string(profile["userId"].integer());
-            if (p.uid == "0") p.uid.clear();
-            p.nickname = music::text::decode_entities(profile["nickname"].str());
+        if (!js::parse(acc.body, root, true) || !root.is_object()) {
+            p.error = "账号接口返回格式异常，请稍后重试";
+            return p;
         }
+        const int code = root["code"].int_value(-1);
+        const auto& profile = root["profile"];
+        if (code == 301 || code == 401 || (code == 200 && profile.is_null())) {
+            p.needs_login = true;
+            p.error = "登录信息已失效，请重新连接";
+            return p;
+        }
+        const auto id = profile["userId"].integer();
+        if (code != 200 || id <= 0) {
+            p.error = "未能读取网易云账号信息，请稍后重试";
+            return p;
+        }
+        p.uid = std::to_string(id);
+        p.nickname = music::text::decode_entities(profile["nickname"].str());
     }
     if (p.uid.empty()) p.uid = uid_hint;
     if (p.uid.empty()) {
@@ -107,17 +121,21 @@ inline Profile fetch_profile(const std::string& cookie, const std::string& uid_h
                             "&limit=1000&offset=0&includeVideo=true";
     const net::Response r = net::get(url, ne_headers(cookie), timeout_ms);
     if (!r.ok()) {
-        p.error = "歌单接口失败（HTTP " + std::to_string(r.status) + "）";
+        p.needs_login = r.status == 401;
+        p.error = p.needs_login ? "登录信息已失效，请重新连接" : r.status <= 0 ?
+            "连接失败，请检查网络后重试" : "暂时无法获取歌单（HTTP " + std::to_string(r.status) + "），请稍后重试";
         return p;
     }
     js::Value root;
     if (!js::parse(r.body, root, true)) {
-        p.error = "歌单返回不是 JSON：" + snippet(r.body);
+        p.error = "歌单接口返回格式异常，请稍后重试";
         return p;
     }
-    const long long code = root["code"].integer(200);
+    const long long code = root["code"].integer(-1);
     if (code != 200) {
-        p.error = "歌单接口返回 code " + std::to_string(code) + "（多半是登录过期，重新登录一次）";
+        p.needs_login = code == 301 || code == 401;
+        p.error = p.needs_login ? "登录信息未通过验证，请重新连接" :
+            "获取歌单失败（代码 " + std::to_string(code) + "），请稍后重试";
         return p;
     }
     const js::Value& list = root["playlist"];
@@ -132,7 +150,8 @@ inline Profile fetch_profile(const std::string& cookie, const std::string& uid_h
         if (pl.name.empty()) continue;
         p.playlists.push_back(std::move(pl));
     }
-    if (p.playlists.empty()) p.error = "这个账号下没有歌单";
+    if (!list.is_array() || (list.size() && p.playlists.empty()))
+        p.error = "未能读取网易云歌单信息，请稍后重试";
     return p;
 }
 

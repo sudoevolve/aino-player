@@ -363,6 +363,17 @@ inline Doc fetch_variant(const music::Variant &variant, const music::Settings &s
         return fetch_netease_lyric(variant.id, settings, timeout_ms);
     case music::Source::QQ:
         return fetch_qq_lyric(variant.id, settings.qq_cookie, timeout_ms);
+    case music::Source::Qishui: {
+        Doc doc;
+        if (!settings.lane_enable[int(music::Lane::JsSource)]) return doc;
+        prov::ExecutionTime budget(timeout_ms);
+        js::Value result;
+        const auto info = "{\"musicInfo\":" + music::lx_music_info(variant, "qs") + "}";
+        if (!lx::Engine::instance().metadata("qs", {"lyric"}, info, result, doc.error)) return doc;
+        doc = from_lrc(decode_lyric_text(result.str(result["lyric"].str())), "汽水");
+        add_translation(doc, decode_lyric_text(result["tlyric"].str(result["translation"].str())));
+        return doc;
+    }
     case music::Source::Kuwo:
     case music::Source::Kugou:
     case music::Source::Migu:
@@ -417,7 +428,7 @@ inline Doc fetch(const music::Track& t, const music::Settings& st, int timeout_m
             return primary;
     }
     for (const auto source :
-         {music::Source::Netease, music::Source::QQ, music::Source::Kuwo, music::Source::Kugou, music::Source::Migu}) {
+         {music::Source::Netease, music::Source::QQ, music::Source::Kuwo, music::Source::Kugou, music::Source::Migu, music::Source::Qishui}) {
         if (net::cancelled())
             break;
         if (!st.enable[int(source)])

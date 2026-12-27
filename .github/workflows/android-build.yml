@@ -1,22 +1,27 @@
 name: android-build
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+permissions:
+  contents: read
 
 jobs:
   android-apk:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.10.2
 
       - name: Install Android SDK components (API 35, NDK, CMake 3.22.1)
         run: |
@@ -30,32 +35,27 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.2.12479018"
 
-      - name: Generate CI signing keystore
+      - name: Build and verify ARM64 preview
+        env:
+          EXPECTED_TAG: ${{ inputs.tag }}
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
         run: |
-          keytool -genkeypair -v \
-            -keystore "$RUNNER_TEMP/aino-release.jks" \
-            -storepass ainoplayer \
-            -alias aino \
-            -keypass ainoplayer \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Aino Player, OU=Mobile, O=Aino, L=Internet, S=Internet, C=CN"
-          echo "AINO_KEYSTORE_PATH=$RUNNER_TEMP/aino-release.jks" >> "$GITHUB_ENV"
-
-      - name: Build Android Release APK
-        run: |
-          gradle -p android assembleRelease --no-daemon --stacktrace
-
-      - name: Package APK artifact
-        run: |
-          mkdir -p dist
-          cp android/app/build/outputs/apk/release/app-release.apk dist/aino-player-v0.5.7-android.apk
-          ls -lh dist/aino-player-v0.5.7-android.apk
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          python3 android/build_apk.py
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+          version = json.loads(pathlib.Path("android/project.json").read_text())["version_name"]
+          tag = os.environ["EXPECTED_TAG"]
+          if tag and tag != "v" + version:
+              raise SystemExit("Android version and release tag differ")
+          with zipfile.ZipFile("android/build/aino-player.apk") as apk:
+              for entry in ["classes.dex", "AndroidManifest.xml", "lib/arm64-v8a/libmain.so"]:
+                  assert apk.getinfo(entry).file_size > 0, entry
+          PY
 
       - name: Upload Android APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: android-apk
-          path: dist/*.apk
+          path: android/build/aino-player.apk
           if-no-files-found: error

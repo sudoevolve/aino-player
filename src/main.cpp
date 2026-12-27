@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
     }
     bool theme_dark = startup_ui.dark;
     win.set_theme(theme_dark ? aino::Theme::dark() : aino::Theme::light());
-    win.set_anim_fps(60.0f);
+    // 使用 aino 的自动刷新率，触控和滚动动画跟随显示器。
 
     start({[&win] { win.wake(); }, [&desktop, &activate_window] { desktop.show(); activate_window(); }, [&win] { win.close(); }, [&win]() -> void* {
 #ifdef _WIN32

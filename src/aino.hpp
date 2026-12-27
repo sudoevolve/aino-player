@@ -3369,6 +3369,9 @@ public:
     /**
      * @brief 内部实现的前置声明，不属于稳定应用扩展接口。
      */
+#ifdef AINO_PLATFORM_ANDROID
+    bool dismiss_touch_popup();
+#endif
     struct Impl;
     /**
      * @brief 内部实现指针，由 Ui 自身管理；应用不得删除、替换或依赖其结构稳定性。
@@ -3556,6 +3559,10 @@ struct WindowConfig {
      * @note 正数钳制到 0.25..1，非正数使用 1；应为有限值。缩小缓冲由系统放大，逻辑布局尺寸保持一致。
      */
     float render_scale = 0.0f;
+#ifdef AINO_PLATFORM_ANDROID
+    // Insets in window pixels, excluding IME. Applied once at the root of each frame.
+    std::function<void(int&, int&, int&, int&)> android_safe_area;
+#endif
 };
 
 /**
@@ -8439,6 +8446,11 @@ struct Ui::Impl {
 
     // 触屏和触控板的滚轮增量常小于一像素。保留余量，避免逐帧四舍五入吞掉慢滑。
     float wheel_offset(uint64_t id, float offset, float delta, float limit) {
+#ifdef AINO_PLATFORM_ANDROID
+        if (gesture_list && gesture_list != id) return offset;
+        gesture_list = id;
+        scroll_moved = (delta > 0 && offset < limit) || (delta < 0 && offset > 0);
+#endif
         if (!recording) return detail::clampf(offset + delta, 0.f, limit);
         float& remainder = flags[detail::hash_combine(id, detail::hash_string("wheel.remainder"))];
         const float next = offset + delta + remainder;
@@ -8527,9 +8539,16 @@ struct Ui::Impl {
     // 否则焦点落在按钮之类的地方时，藏了就等于把拼音吞掉。
     bool ime_owner = false;
 
+    // Physical origin of the content viewport, also used by scroll clips and caret bounds.
+    Vec2 viewport_origin{};
+#ifdef AINO_PLATFORM_ANDROID
+    uint64_t touch_popup = 0, touch_popup_next = 0;
+    uint64_t gesture_list = 0;
+    bool scroll_moved = false;
+#endif
     // 把逻辑坐标矩形转成物理像素矩形
     Rect phys(const Rect& r) const {
-        return Rect(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+        return Rect(viewport_origin.x + r.x * scale, viewport_origin.y + r.y * scale, r.w * scale, r.h * scale);
     }
     float px(float v) const { return v * scale; }
     // 字体尺寸必须额外乘 text_scale；普通坐标不要走这里。
@@ -8549,8 +8568,8 @@ struct Ui::Impl {
     float xf_angle()   const { return std::atan2(xf.b, xf.a); }        // 弧度，顺时针
 
     Vec2 xf_map(float x, float y) const {
-        return Vec2((xf.a * x + xf.c * y + xf.e) * scale,
-                    (xf.b * x + xf.d * y + xf.f) * scale);
+        return Vec2(viewport_origin.x + (xf.a * x + xf.c * y + xf.e) * scale,
+                    viewport_origin.y + (xf.b * x + xf.d * y + xf.f) * scale);
     }
     // 逻辑矩形 → 物理像素矩形。无旋转时精确，有旋转时返回包围盒（裁剪/阴影用）
     Rect xf_phys(const Rect& r) const {
@@ -8906,6 +8925,16 @@ bool Ui::request_next_frame() {
     impl->request_repaint();
     return true;
 }
+#ifdef AINO_PLATFORM_ANDROID
+bool Ui::dismiss_touch_popup() {
+    if (!impl->touch_popup) return false;
+    impl->flags[impl->touch_popup] = 0;
+    impl->touch_popup = 0;
+    set_focus(nullptr);
+    repaint();
+    return true;
+}
+#endif
 void Ui::repaint() {
     if (!impl->measure_on && impl->request_repaint) impl->request_repaint();
 }
@@ -9711,35 +9740,38 @@ void Ui::draw_bitmap(const Rect& box, const uint8_t* rgba, int w, int h, float r
     if (!rgba || w <= 0 || h <= 0 || box.w <= 0.0f || box.h <= 0.0f) return;
     if (impl->measure_on) { impl->measure_add(box); return; }
     if (!impl->canvas) return;
-    Canvas& cv = *impl->canvas;
+    Canvas& cv = impl->raster();
     Rect p = impl->xf_phys(box);
     if (p.w <= 0.0f || p.h <= 0.0f) return;
 
-    const int x0 = int(std::floor(p.x));
-    const int y0 = int(std::floor(p.y));
-    const int x1 = int(std::ceil(p.right()));
-    const int y1 = int(std::ceil(p.bottom()));
+    // Clip before bilinear sampling, particularly for large covers entering a scroll view.
+    const int x0 = std::max(cv.clipped ? cv.clip_x0 : 0, int(std::floor(p.x)));
+    const int y0 = std::max(cv.clipped ? cv.clip_y0 : 0, int(std::floor(p.y)));
+    const int x1 = std::min(cv.clipped ? cv.clip_x1 : cv.w, int(std::ceil(p.right())));
+    const int y1 = std::min(cv.clipped ? cv.clip_y1 : cv.h, int(std::ceil(p.bottom())));
+    if (x0 >= x1 || y0 >= y1) return;
     const float fx = float(w) / p.w;
     const float fy = float(h) / p.h;
     const float rad = impl->xf_len(std::max(radius, 0.0f));
 
     for (int y = y0; y < y1; ++y) {
+        const float cy = float(y) + 0.5f;
+        const float dy = std::max(std::max(p.y + rad - cy, cy - (p.y + p.h - rad)), 0.0f);
+        const float sy = detail::clampf((cy - p.y) * fy - 0.5f, 0.0f, float(h - 1));
+        const int iy = int(sy), iy1 = std::min(iy + 1, h - 1);
+        const float ty = sy - float(iy);
         for (int x = x0; x < x1; ++x) {
             float cover = 1.0f;
-            if (rad > 0.0f) {
-                const float cx = float(x) + 0.5f, cy = float(y) + 0.5f;
+            if (rad > 0.0f && (dy > 0.0f || rad < 0.5f ||
+                float(x) + 0.5f < p.x + rad || float(x) + 0.5f > p.right() - rad)) {
+                const float cx = float(x) + 0.5f;
                 const float dx = std::max(std::max(p.x + rad - cx, cx - (p.x + p.w - rad)), 0.0f);
-                const float dy = std::max(std::max(p.y + rad - cy, cy - (p.y + p.h - rad)), 0.0f);
                 cover = detail::clampf(rad - std::sqrt(dx * dx + dy * dy) + 0.5f, 0.0f, 1.0f);
                 if (cover <= 0.0f) continue;
             }
-            float sx = (float(x) + 0.5f - p.x) * fx - 0.5f;
-            float sy = (float(y) + 0.5f - p.y) * fy - 0.5f;
-            sx = detail::clampf(sx, 0.0f, float(w - 1));
-            sy = detail::clampf(sy, 0.0f, float(h - 1));
-            const int ix = int(sx), iy = int(sy);
-            const int ix1 = std::min(ix + 1, w - 1), iy1 = std::min(iy + 1, h - 1);
-            const float tx = sx - float(ix), ty = sy - float(iy);
+            const float sx = detail::clampf((float(x) + 0.5f - p.x) * fx - 0.5f, 0.0f, float(w - 1));
+            const int ix = int(sx), ix1 = std::min(ix + 1, w - 1);
+            const float tx = sx - float(ix);
             const uint8_t* c00 = rgba + (size_t(iy) * size_t(w) + size_t(ix)) * 4u;
             const uint8_t* c10 = rgba + (size_t(iy) * size_t(w) + size_t(ix1)) * 4u;
             const uint8_t* c01 = rgba + (size_t(iy1) * size_t(w) + size_t(ix)) * 4u;
@@ -10866,6 +10898,10 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
     PopupChoice result;
     if (items.empty()) return result;
     auto* im = ui.impl;
+#ifdef AINO_PLATFORM_ANDROID
+    item_h = std::max(item_h, 44.f);
+    wanted_width = std::max(wanted_width, 152.f);
+#endif
     const int count = int(items.size());
     const auto item_enabled = [&](int i) {
         return !options || (!items[size_t(i)].empty() &&
@@ -10941,7 +10977,15 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
     if (follow) first = clampi(first, std::max(0, hi - rows + 1), std::min(hi, count - rows));
     if (list.contains(keys.mouse) && !im->gate_blocked(Ui::Impl::Z_FRAME_END, keys.mouse.x, keys.mouse.y)
         && std::fabs(keys.wheel) > .001f) {
+#ifdef AINO_PLATFORM_ANDROID
+        float& remainder = im->flags[hash_combine(id, 0x746f756368ull)];
+        remainder -= keys.wheel * 44.f / item_h;
+        const int steps = int(remainder);
+        first = clampi(first + steps, 0, count - rows);
+        remainder -= steps;
+#else
         first = clampi(first - int(std::round(keys.wheel * 3.0f)), 0, count - rows);
+#endif
     }
     const bool pointer_navigation = !keyboard_navigation && (keys.mouse_delta.x != 0 || keys.mouse_delta.y != 0
         || keys.pressed[0] || keys.pressed[1] || std::fabs(keys.wheel) > .001f);
@@ -10987,6 +11031,9 @@ inline PopupChoice popup_choices(Ui& ui, uint64_t id, const Rect& anchor,
         || (!opened && (keys.pressed[0] || keys.pressed[1]) && !list.contains(keys.mouse)
             && !anchor.contains(keys.mouse) && !(keep_open_area && keep_open_area->contains(keys.mouse)));
     if (result.index < 0 && !result.dismissed) {
+#ifdef AINO_PLATFORM_ANDROID
+        im->touch_popup_next = id;
+#endif
         if (navigate) {
             im->pointer_nav_next_focus = im->focus_id;
             im->pointer_nav_next_scope = im->focus_scope_id;
@@ -13597,8 +13644,8 @@ void Ui::spinner(const Rect& box, const Style& st) {
     const bool spin = !st.disabled && visible && !impl->gate_blocked_pointer()
                    && (st.animated || hovered);
 
-    const float cx = impl->px(box.cx());
-    const float cy = impl->px(box.cy());
+    const float cx = impl->viewport_origin.x + impl->px(box.cx());
+    const float cy = impl->viewport_origin.y + impl->px(box.cy());
     const float rad = impl->px(std::max(d * 0.5f - 1.5f, 1.0f));
     const float lw  = impl->px(std::max(1.5f, d * 0.12f));
 
@@ -13912,6 +13959,9 @@ void Ui::bars(const std::vector<float>& values, const Rect& box, const Style& st
 // 只在这段计时窗口内请求重绘，弹出之后不再要帧 —— 否则指针压着不动也会
 // 常驻刷新，把空闲 CPU 从 0% 抬起来。
 void Ui::tooltip(const Rect& anchor, const std::string& text, const Style& st) {
+#ifdef AINO_PLATFORM_ANDROID
+    return; // Long touches must not open desktop hover labels over the finger.
+#endif
     if (text.empty() || st.disabled) return;
     // 锚点不产生 interact，得自己登记成悬停区域，否则指针移上来不会重绘，
     // 计时器根本没机会开始跑。
@@ -15967,6 +16017,9 @@ inline float scrollbar_alpha(Ui::Impl* ui, uint64_t id, bool hot, bool moved) {
 // 比"翻一页"更好预测，也少一次点击）。拖动时鼠标可以离开视口 —— 后端已经
 // SetCapture，down[0] 仍然成立。返回鼠标是否在热区上（用来加深颜色）。
 inline bool scrollbar_interact(Ui::Impl* ui, uint64_t id, const Rect& box, float max_offset, float& offset) {
+#ifdef AINO_PLATFORM_ANDROID
+    return false; // The right edge is for list actions, never a click-to-jump track.
+#endif
     if (ui->measure_on) return false;
     const ScrollbarGeom g = scrollbar_geom(box, offset, max_offset);
     const Input& kin = ui->input;
@@ -23720,6 +23773,9 @@ struct AndroidState {
     int      gesture_axis = 0;
     // 纵向手势独占本次触摸：取消尚未消费的按下，抬手也不能恢复点击资格。
     bool     touch_scroll = false;
+    float velocity = 0.f; // logical pixels per second
+    bool coasting = false, stop_tap = false;
+    int64_t last_motion_ns = 0;
     float    touch_start_x = 0.0f, touch_start_y = 0.0f, touch_last_y = 0.0f;
     uint64_t click_time_ms = 0;
     float    click_x = 0.0f, click_y = 0.0f;
@@ -24246,7 +24302,13 @@ inline void android_handle_key(AndroidState* s, AInputEvent* e, bool down) {
     s->owner->next_frame_at = std::chrono::steady_clock::now();
 }
 
-inline void android_touch_begin(AndroidState* s, float px, float py) {
+inline void android_touch_begin(AndroidState* s, float px, float py, int64_t time_ns) {
+    s->stop_tap = s->coasting && std::fabs(s->velocity) > 160.f;
+    s->coasting = false;
+    s->velocity = 0;
+    s->wheel = 0;
+    s->last_motion_ns = time_ns;
+    s->owner->ui.impl->gesture_list = 0;
     const float ds = s->owner->scale / s->render_scale;
     const uint64_t now = android_now_ms();
     s->mx = px;
@@ -24263,15 +24325,15 @@ inline void android_touch_begin(AndroidState* s, float px, float py) {
     s->touch_start_y = py;
     s->touch_last_y = py;
     s->btn_down[0] = true;
-    s->btn_pressed[0] = true;
+    s->btn_pressed[0] = !s->stop_tap;
 }
 
 // 手势阈值（逻辑像素）。Android 的 touch slop 是 8dp，但竖持拇指按下按钮时
 // 的自然漂移常达 10~15px，阈值太小会把"想点击"误判成"想滚动"—— 表现是
 // 按下有反馈、抬手却不生效（多点几次才中，且状态直接跳变、跳过动画）。
-inline constexpr float kAinoTouchSlop = 24.0f;
+inline constexpr float kAinoTouchSlop = 9.0f;
 
-inline void android_touch_move(AndroidState* s, float px, float py) {
+inline void android_touch_move(AndroidState* s, float px, float py, int64_t time_ns) {
     const float ds = s->owner->scale / s->render_scale;
     s->mx = px;
     s->my = py;
@@ -24279,14 +24341,14 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
     const float dx = px - s->touch_start_x, dy = py - s->touch_start_y;
     if (s->gesture_axis == 0) {
         // 方向未定：超过阈值后按主导轴锁死，本次触摸不再改判。
-        // 纵向要"明显竖直"（|dy| ≥ 1.5|dx|）才算滚动意图 —— 斜着滑不算。
+        // 拇指斜向上滑仍归列表，横向拖动留给进度条。
         const float threshold = kAinoTouchSlop * ds;
         if (std::fabs(dx) < threshold && std::fabs(dy) < threshold) {
             s->mx = px;   // 阈值内也更新位置：滑块跟手需要
             s->my = py;
             return;
         }
-        if (std::fabs(dy) >= std::fabs(dx) * 1.5f) {
+        if (std::fabs(dy) >= std::fabs(dx)) {
             s->gesture_axis = 1;   // 竖向 → 滚动：控件不再"按住"
             s->touch_scroll = true;
             s->btn_down[0] = false;
@@ -24297,7 +24359,14 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
     }
     if (s->gesture_axis == 1) {
         // 手指向下（py 增大）= 想看上面的内容 = 滚轮向上（正值），与 X11 Button4 同号。
-        s->wheel += (py - s->touch_last_y) / (40.0f * ds);
+        const float delta = (py - s->touch_last_y) / ds;
+        const float dt = float(time_ns - s->last_motion_ns) * 1e-9f;
+        if (dt > 0.001f) {
+            const float speed = clampf(delta / dt, -4800.f, 4800.f);
+            s->velocity = dt > .12f ? 0.f : s->velocity + (speed - s->velocity) * std::min(1.f, dt * 32.f);
+        }
+        s->last_motion_ns = time_ns;
+        s->wheel += delta / 44.f;
         s->touch_last_y = py;
     } else {
         s->mx = px;
@@ -24305,8 +24374,12 @@ inline void android_touch_move(AndroidState* s, float px, float py) {
     }
 }
 
-inline void android_touch_end(AndroidState* s, bool cancel, float py) {
+inline void android_touch_end(AndroidState* s, bool cancel, float py, int64_t time_ns) {
     s->scroll_rows.release();
+    s->coasting = !cancel && s->touch_scroll && std::fabs(s->velocity) >= 110.f &&
+                  time_ns - s->last_motion_ns < 90000000;
+    if (s->stop_tap && !s->touch_scroll) cancel = true;
+    s->stop_tap = false;
     if (cancel || s->touch_scroll) s->btn_pressed[0] = false;
     if (!cancel) {
         // Once scrolling owns the gesture, UP must never become a click, even
@@ -24329,11 +24402,12 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
         // v1 只跟第一根手指：POINTER_DOWN 视为转滚动，POINTER_UP 只在抬起的是
         // 指针 0 时才当作抬手（Android 移除指针后其余指针的下标会前移，不追）。
         const uint32_t action = uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_MASK;
+        const auto time_ns = AMotionEvent_getEventTime(e);
         const float px = AMotionEvent_getX(e, 0);
         const float py = AMotionEvent_getY(e, 0);
         switch (action) {
             case AMOTION_EVENT_ACTION_DOWN:
-                android_touch_begin(s, px, py);
+                android_touch_begin(s, px, py, time_ns);
                 break;
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 if (s->gesture_axis != 1) {   // 第二根手指：一律转入滚动
@@ -24345,19 +24419,19 @@ inline int32_t android_handle_input(AndroidApp* app, AInputEvent* e) {
                 }
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
-                android_touch_move(s, px, py);
+                android_touch_move(s, px, py, time_ns);
                 break;
             case AMOTION_EVENT_ACTION_UP:
-                s->mx = px; s->my = py;
-                android_touch_end(s, false, py);
+                if (py != s->my || px != s->mx) android_touch_move(s, px, py, time_ns);
+                android_touch_end(s, false, py, time_ns);
                 break;
             case AMOTION_EVENT_ACTION_POINTER_UP: {
                 const uint32_t index = (uint32_t(AMotionEvent_getAction(e)) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> 8;
-                if (index == 0) android_touch_end(s, false, py);
+                if (index == 0) android_touch_end(s, false, py, time_ns);
                 break;
             }
             case AMOTION_EVENT_ACTION_CANCEL:
-                android_touch_end(s, true, py);
+                android_touch_end(s, true, py, time_ns);
                 break;
             default: return 0;
         }
@@ -24417,6 +24491,7 @@ inline void android_handle_cmd(AndroidApp* app, int32_t cmd) {
             o->need_frame = true;
             break;
         case AINO_APP_CMD_LOST_FOCUS:
+            s->coasting = false;
             // 失焦清修饰键与按住状态（对齐桌面端 WM_KILLFOCUS / FocusOut 语义）
             for (int i = 0; i < KEY_COUNT; ++i) s->key_down[i] = false;
             for (int i = 0; i < 3; ++i) s->btn_down[i] = false;
@@ -24457,10 +24532,16 @@ inline void android_feed_input(AndroidState* s) {
     // 命中判定要加回平移量。
     const float ds = s->device_scale;
     const Vec2 prev = in.mouse;
-    in.mouse = Vec2(s->mx / ds, (s->my + float(s->ime_pan) / s->render_scale) / ds);
+    in.mouse = Vec2(s->mx / ds - u->viewport_origin.x / o->scale,
+                    s->my / ds + (float(s->ime_pan) - u->viewport_origin.y) / o->scale);
+    in.touch_scrolling = s->touch_scroll || s->coasting || (s->wheel != 0.f && !s->btn_down[0]);
+    if (in.touch_scrolling) {
+        // Keep ownership with the list where the finger landed even outside its bounds.
+        in.mouse = Vec2(s->touch_start_x / ds - u->viewport_origin.x / o->scale,
+            s->touch_start_y / ds + (float(s->ime_pan) - u->viewport_origin.y) / o->scale);
+    }
     in.mouse_prev = prev;
     in.mouse_delta = Vec2(in.mouse.x - prev.x, in.mouse.y - prev.y);
-    in.touch_scrolling = s->touch_scroll || (s->wheel != 0.f && !s->btn_down[0]);
     in.pointer_hover = !in.touch_scrolling && (s->btn_down[0] || s->btn_released[0]);
     if (in.touch_scrolling || (!s->btn_down[0] && !s->btn_released[0])) {
         u->active = 0; u->active_scope_id = 0;
@@ -24697,6 +24778,24 @@ void Window::render() {
 
     float dt = o->frame_delta();
     if (dt > 0.25f) { o->ui.impl->caret_blink += dt - 0.25f; dt = 0.25f; }
+    int left = 0, top = 0, right = 0, bottom = 0;
+    if (o->cfg.android_safe_area) {
+        o->cfg.android_safe_area(left, top, right, bottom);
+        const auto pixels = [s](int value) { return int(std::ceil(std::max(0, value) * s->render_scale)); };
+        left = pixels(left); right = pixels(right);
+        top = pixels(top); bottom = pixels(bottom);
+        if (left + right >= o->client_w) left = right = 0;
+        if (top + bottom >= o->client_h) top = bottom = 0;
+    }
+    const float width = float(o->client_w - left - right) / o->scale;
+    const float height = float(o->client_h - top - bottom) / o->scale;
+    auto& origin = o->ui.impl->viewport_origin;
+    if (origin.x != left || origin.y != top || width != o->ui.width() || height != o->ui.height()) {
+        origin = Vec2(float(left), float(top));
+        s->release_frame();
+        s->paint.valid = false;
+        s->content_render_next = true;
+    }
     const bool inset_frame = s->inset_pending || s->ime_anim_pending;
 
     // 键盘高度向目标值做指数收敛（~300ms，与键盘动画同速）。Java 侧 insets
@@ -24773,6 +24872,12 @@ void Window::render() {
     bool recorded = false;
     std::vector<uint8_t> scratch;
     if (content_render) {
+        if (s->coasting && s->wheel == 0.f) {
+            const float fade = std::exp(-6.f * std::min(dt, .05f));
+            s->wheel = s->velocity * (1.f - fade) / (6.f * 44.f);
+            s->velocity *= fade;
+        }
+        o->ui.impl->scroll_moved = false;
         detail::android_feed_input(s);
         // Release still participates in click hit-testing. One subsequent content
         // frame clears touch hover even for passive, non-animated hover visuals.
@@ -24795,9 +24900,20 @@ void Window::render() {
             s->scroll_rows.release();
         });
         const uint64_t ui_started = s->profile ? profile_now() : 0;
-        ui.begin_frame(float(o->client_w) / o->scale, float(o->client_h) / o->scale, dt, o->scale);
+        ui.begin_frame(width, height, dt, o->scale);
+        if (o->cfg.android_safe_area) {
+            ui.clear(Color::hex(0x10151C));
+            ui.push_clip({0, 0, width, height});
+        }
+        ui.impl->touch_popup_next = 0;
         if (o->frame_cb_ptr) o->frame_cb_ptr();
-        ui.end_frame();
+        if (s->coasting) {
+            if (ui.impl->scroll_moved && std::fabs(s->velocity) > 18.f) ui.request_animation_frame();
+            else s->coasting = false;
+        }
+        ui.end_frame(); // Include deferred menus in the same viewport.
+        ui.impl->touch_popup = ui.impl->touch_popup_next;
+        if (o->cfg.android_safe_area) ui.pop_clip();
         recorded = paint.finish(damage);
         if (!scratch.empty()) {
             o->canvas.px = nullptr;
@@ -25968,6 +26084,28 @@ inline SystemIconMask load_system_icon(SystemIcon icon, int size) {
         case SystemIcon::NextTrack:
             poly({Vec2(7.5f, 6.5f), Vec2(16.0f, 12), Vec2(7.5f, 17.5f)});
             raster_rrect(cv, Rect(16.5f * u, 6.5f * u, 2.0f * u, 11.0f * u), white, 0.8f * u);
+            break;
+        case SystemIcon::Menu:
+            for (int y : {6, 12, 18}) line(4, float(y), 20, float(y));
+            break;
+        case SystemIcon::Shuffle:
+            line(3, 6, 7, 6); line(7, 6, 16, 18); line(16, 18, 21, 18);
+            line(3, 18, 7, 18); line(7, 18, 9.5f, 14.5f);
+            line(13.5f, 9.5f, 16, 6); line(16, 6, 21, 6);
+            for (float y : {6.0f, 18.0f}) {
+                line(18, y - 3, 21, y); line(21, y, 18, y + 3);
+            }
+            break;
+        case SystemIcon::RepeatAll:
+        case SystemIcon::RepeatOne:
+            line(4, 13, 4, 8); line(4, 8, 6, 6); line(6, 6, 19, 6);
+            line(16, 3, 19, 6); line(19, 6, 16, 9);
+            line(20, 11, 20, 16); line(20, 16, 18, 18); line(18, 18, 5, 18);
+            line(8, 15, 5, 18); line(5, 18, 8, 21);
+            if (icon == SystemIcon::RepeatOne) {
+                line(10.5f, 11, 12.5f, 9.5f, 1.8f);
+                line(12.5f, 9.5f, 12.5f, 14.5f, 1.8f);
+            }
             break;
         case SystemIcon::List:
             for (int i = 0; i < 3; ++i) {

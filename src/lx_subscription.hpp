@@ -30,6 +30,8 @@
 
 namespace lx::sub {
 
+inline constexpr char kSixSourceUrl[] = "https://hebijunge.github.io/musicfree-plugins/plugins/lx.plugin.js";
+
 constexpr size_t kMaxScriptBytes = 8u * 1024u * 1024u;
 constexpr size_t kMaxStoreBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxSubscriptions = 256;
@@ -365,6 +367,10 @@ inline bool validate_script_payload(const net::Response& response, std::string& 
     if (stripped[first] == '{' || stripped[first] == '[') {
         js::Value parsed;
         if (js::parse(stripped, parsed, false)) {
+            if (parsed["plugins"].is_array()) {
+                error = "这是插件清单，请改用 LX 单文件 JS 链接。MusicFree 插件格式不兼容";
+                return false;
+            }
             std::string detail;
             if (parsed.is_object()) {
                 detail = parsed["message"].str(parsed["msg"].str(parsed["error"].str()));
@@ -468,6 +474,12 @@ public:
         return items_;
     }
 
+    bool bundled_seen() {
+        load();
+        std::lock_guard<std::mutex> lock(mu_);
+        return bundled_seen_;
+    }
+
     bool auto_update_on_start() {
         load();
         std::lock_guard<std::mutex> lock(mu_);
@@ -556,10 +568,12 @@ public:
             }
             next.push_back(entry);
         }
-        if (!save_disk(next, auto_update, error)) return false;
+        const bool seen = bundled_seen() || entry.url == kSixSourceUrl;
+        if (!save_disk(next, auto_update, error, seen)) return false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             items_ = std::move(next);
+            bundled_seen_ = seen;
             ++revision_;
         }
         return true;
@@ -661,11 +675,14 @@ private:
         }
         std::lock_guard<std::mutex> lock(mu_);
         auto_update_on_start_ = root["auto_update_on_start"].truthy();
+        // An explicit unsubscribe must survive a restart, including after upgrading an old store.
+        bundled_seen_ = root["hebijunge_seen"].truthy() || std::any_of(loaded.begin(), loaded.end(),
+            [](const auto& item) { return item.url == kSixSourceUrl; });
         items_ = std::move(loaded);
         ++revision_;
     }
 
-    bool save_disk(const std::vector<Subscription>& entries, bool auto_update, std::string& error) const {
+    bool save_disk(const std::vector<Subscription>& entries, bool auto_update, std::string& error, bool seen = false) const {
         const std::string path = store_path();
         if (path.empty()) {
             error = "无法访问配置目录";
@@ -673,6 +690,7 @@ private:
         }
         std::string json = "{\"version\":1,\"auto_update_on_start\":";
         json += auto_update ? "true" : "false";
+        if (seen || bundled_seen_) json += ",\"hebijunge_seen\":true";
         json += ",\"subscriptions\":[";
         for (size_t i = 0; i < entries.size(); ++i) {
             if (i) json += ',';
@@ -723,6 +741,7 @@ private:
     std::once_flag load_once_;
     std::vector<Subscription> items_;
     bool auto_update_on_start_ = false;
+    bool bundled_seen_ = false;
     bool writable_ = true;
     std::string error_;
     std::atomic<unsigned> revision_{0};
@@ -736,7 +755,8 @@ inline SyncOutcome pull_and_install(const std::string& raw_url,
                                     const std::string& dir,
                                     lx::Engine& engine,
                                     Store& store,
-                                    const Subscription* existing = nullptr) {
+                                    const Subscription* existing = nullptr,
+                                    const char* bundled = nullptr, size_t bundled_size = 0) {
     SyncOutcome out;
     if (dir.empty()) {
         out.error = "无法访问用户音源目录";
@@ -773,7 +793,14 @@ inline SyncOutcome pull_and_install(const std::string& raw_url,
 
     const bool use_conditional = is_existing && local_exists &&
         (!sub.etag.empty() || !sub.last_modified.empty());
-    const FetchResult fetched = fetch_script(url, sub.etag, sub.last_modified, use_conditional);
+    FetchResult fetched;
+    if (bundled) {
+        if (url != kSixSourceUrl || is_existing) { out.error = "该订阅已存在或链接不匹配"; return out; }
+        fetched.body.assign(bundled, bundled_size);
+        fetched.status = FetchResult::Status::Updated;
+    } else {
+        fetched = fetch_script(url, sub.etag, sub.last_modified, use_conditional);
+    }
 
     auto record_failure = [&](const std::string& reason) {
         out.kind = SyncOutcome::Kind::Failed;
@@ -835,6 +862,26 @@ inline SyncOutcome pull_and_install(const std::string& raw_url,
 
     // 确定目标文件名（已订阅条目保持原文件名，不产生副本）
     std::string target_file = sub.file;
+    // 在线获取保留独立的固定文件名，之后转为订阅时沿用同一份文件。
+    if (bundled) target_file = "lx_hebijunge.js";
+    if (target_file.empty() && url == kSixSourceUrl) {
+        const std::string bundled_file = "lx_hebijunge.js";
+        const auto path = platform::join(dir, bundled_file);
+        const auto claimed = store.claimed_file_keys({});
+        if (!claimed.count(lx::Engine::canonical_file_key(bundled_file)) &&
+            (!platform::exists(path) || engine.script_fingerprint(bundled_file) == body_md5))
+            target_file = bundled_file;
+        else if (!claimed.count(lx::Engine::canonical_file_key(bundled_file))) {
+            std::ifstream old(platform::fs::u8path(path), std::ios::binary);
+            std::string prefix(4096, '\0');
+            old.read(prefix.data(), std::streamsize(prefix.size()));
+            prefix.resize(size_t(old.gcount()));
+            const auto header = lx::parse_header(prefix);
+            const auto author = header.find("author"), name = header.find("name");
+            if (author != header.end() && author->second == "hebijunge" &&
+                name != header.end() && name->second == "六源合一") target_file = bundled_file;
+        }
+    }
     if (target_file.empty()) {
         const auto claimed = store.claimed_file_keys(is_existing ? sub.id : std::string());
         target_file = choose_filename(dir, url, header_name, fetched.content_disposition, body_md5, claimed);
@@ -842,6 +889,10 @@ inline SyncOutcome pull_and_install(const std::string& raw_url,
     const std::string dest_path = platform::join(dir, target_file);
     const bool target_exists = platform::exists(dest_path);
     const std::string target_loaded_fp = engine.script_fingerprint(target_file);
+    if (bundled && target_exists && target_loaded_fp != body_md5) {
+        out.error = "保留本地同名音源，未覆盖";
+        return out;
+    }
 
     // 若内容与当前已加载脚本完全一致，无需重复 QuickJS 初始化和重写磁盘。
     if (target_exists && !target_loaded_fp.empty() && target_loaded_fp == body_md5) {
@@ -909,7 +960,7 @@ inline SyncOutcome pull_and_install(const std::string& raw_url,
     sub.checked_at = now;
     sub.updated_at = now;
     sub.last_ok = true;
-    sub.last_status = is_existing ? (content_changed ? "已更新" : "已同步") : "导入成功";
+    sub.last_status = bundled ? "内置音源" : is_existing ? (content_changed ? "已更新" : "已同步") : "导入成功";
 
     if (is_existing || save_subscription) {
         std::string save_err;

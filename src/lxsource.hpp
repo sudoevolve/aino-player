@@ -58,9 +58,9 @@ class Script;  // 前向声明：C 回调和 detail 下面的垫片都要用到�
 // ---------------------------------------------------------------- 数据结构
 
 struct Decl {                          // 脚本声明的"我支持哪个平台"
-    std::string key;                   // wy / tx / kw / kg / mg
+    std::string key;                   // wy / tx / kw / kg / mg / qs
     std::string name;                  // 脚本里给这个平台起的名字
-    std::vector<std::string> actions;  // musicUrl / lyric / pic
+    std::vector<std::string> actions;  // musicUrl / lyric / pic / search 等扩展
     std::vector<std::string> qualitys;
 };
 
@@ -351,8 +351,22 @@ public:
 
     bool load(const std::string& path, const std::string& script, std::string& err);
     bool init(std::string& err);
+    bool request_info(const std::string& platform, const std::string& action, const std::string& info,
+                      std::string& err, bool background, const std::function<bool(JSValueConst)>& consume);
     bool music_url(const std::string& platform, const std::string& quality,
                    const std::string& music_info_json, std::string& url, std::string& err, bool background = false);
+    bool metadata(const std::string& key, const std::string& action, const std::string& info,
+                  js::Value& result, std::string& err) {
+        return request_info(key, action, info, err, true, [&](JSValueConst out) {
+            JSValue json = JS_JSONStringify(ctx_, out, JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(json)) { err = detail::take_exception(ctx_); return false; }
+            auto text = detail::from_js(ctx_, json);
+            JS_FreeValue(ctx_, json);
+            if (text.size() <= 4 * 1024 * 1024 && js::parse(text, result)) return true;
+            err = "音源返回的数据无效或过大";
+            return false;
+        });
+    }
     void close();
 
     // 只由后台维护调用，忙碌的脚本直接跳过，避免 GC 阻塞点播或 UI。
@@ -1214,8 +1228,9 @@ inline bool Script::init(std::string& err) {
     return true;
 }
 
-inline bool Script::music_url(const std::string& platform, const std::string& quality,
-                              const std::string& music_info_json, std::string& url, std::string& err, bool background) {
+inline bool Script::request_info(const std::string& platform, const std::string& action,
+                                 const std::string& info, std::string& err, bool background,
+                                 const std::function<bool(JSValueConst)>& consume) {
     struct Priority {
         std::atomic<unsigned>& counter; bool active;
         Priority(std::atomic<unsigned>& c, bool a) : counter(c), active(a) { if (active) ++counter; }
@@ -1230,11 +1245,11 @@ inline bool Script::music_url(const std::string& platform, const std::string& qu
     if (!eval("__lxBeginRequest()", "<begin-request>", err)) return false;
     struct Tasks { Script& script; ~Tasks() { script.clear_tasks(); } } tasks{*this};
 
-    const std::string payload = "{\"source\":" + detail::js_quote(platform) + ",\"action\":\"musicUrl\",\"info\":{\"type\":" +
-        detail::js_quote(quality) + ",\"musicInfo\":" + (music_info_json.empty() ? "{}" : music_info_json) + "}}";
-    JSValue arg = JS_ParseJSON(ctx_, payload.c_str(), payload.size(), "<musicUrl>");
+    const std::string payload = "{\"source\":" + detail::js_quote(platform) + ",\"action\":" +
+        detail::js_quote(action) + ",\"info\":" + info + "}";
+    JSValue arg = JS_ParseJSON(ctx_, payload.c_str(), payload.size(), "<lx-request>");
     if (JS_IsException(arg)) {
-        err = "构造 musicUrl 参数失败: " + detail::take_exception(ctx_);
+        err = "构造 LX 请求失败: " + detail::take_exception(ctx_);
         JS_FreeValue(ctx_, arg);
         return false;
     }
@@ -1243,16 +1258,25 @@ inline bool Script::music_url(const std::string& platform, const std::string& qu
     JS_FreeValue(ctx_, arg);
     if (!ok) { JS_FreeValue(ctx_, out); return false; }
 
-    if (JS_IsString(out)) {
-        url = detail::from_js(ctx_, out);
-    } else if (JS_IsObject(out)) {
-        JSValue u = JS_GetPropertyStr(ctx_, out, "url");
-        url = detail::from_js(ctx_, u);
-        JS_FreeValue(ctx_, u);
-    }
+    const bool accepted = consume(out);
     JS_FreeValue(ctx_, out);
+    if (net::cancelled()) { err = "脚本请求已取消或超时"; return false; }
+    return accepted;
+}
 
-    if (net::cancelled()) { err = "脚本请求已取消或超过 12 秒"; return false; }
+inline bool Script::music_url(const std::string& platform, const std::string& quality,
+                              const std::string& music_info_json, std::string& url, std::string& err, bool background) {
+    const auto info = "{\"type\":" + detail::js_quote(quality) + ",\"musicInfo\":" +
+        (music_info_json.empty() ? "{}" : music_info_json) + "}";
+    if (!request_info(platform, "musicUrl", info, err, background, [&](JSValueConst out) {
+        if (JS_IsString(out)) url = detail::from_js(ctx_, out);
+        else if (JS_IsObject(out)) {
+            JSValue u = JS_GetPropertyStr(ctx_, out, "url");
+            url = detail::from_js(ctx_, u);
+            JS_FreeValue(ctx_, u);
+        }
+        return true;
+    })) return false;
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
         if (err.empty()) err = url.empty() ? "脚本没有返回直链" : ("无效直链: " + url);
         return false;
@@ -1317,7 +1341,19 @@ public:
         // 0 已验证，1 未验证，2 样本失败，3 不支持音质，4 临时网络冷却。
         int availability = 1, latency_ms = 300001;
         bool estimated = false;
+        int quality_loss = 0, reliability_cost = 0;
+        bool measured_start = false;
     };
+    static bool prefer_source(const Selection& a, const Selection& b) {
+        // Keep measured times intact for diagnostics. A small uncertainty margin avoids
+        // choosing stale cross-quality estimates over similar current measurements.
+        auto priority = [](const Selection& item) {
+            return std::make_tuple(item.availability, item.quality_loss,
+                item.latency_ms + item.reliability_cost + (item.estimated ? 250 : 0));
+        };
+        const auto left = priority(a), right = priority(b);
+        return left != right ? left < right : a.file < b.file;
+    }
     struct FixedSource {
         std::string file, name;
         int verified_platforms = 0, supported_platforms = 0, latency_ms = 300001;
@@ -1341,8 +1377,13 @@ public:
             health->quality == quality && (!exact || exact->verified_revision <= health->checked_revision);
         const bool passed = !failed_check && ((exact && exact->verified) || (health && health->state == 2 && health->quality == quality));
         out.availability = failed_check && now < health->retry_at ? 2 : passed ? 0 : 1;
-        // 先比较同一口径的样本延迟，不能把一个源的首段解码时间与另一个的 64 KiB 下载直接混排。
-        if (exact && exact->load_ms > 0) { out.latency_ms = exact->load_ms; out.estimated = exact->cached; }
+        // 真正的启动耗时包含取址和首段缓冲。测速只作先验，近期多首失败降低优先级。
+        if (exact && exact->failed_at && now < exact->failed_at + 60000)
+            out.reliability_cost = int(exact->failed_songs.size()) * 750;
+        if (exact && exact->ready_ms > 0 && !exact->cached && exact->verified) {
+            out.measured_start = true;
+            out.latency_ms = exact->ready_ms;
+        } else if (exact && exact->load_ms > 0) { out.latency_ms = exact->load_ms; out.estimated = exact->cached; }
         else if (health && health->state == 2 && health->load_ms > 0) {
             out.latency_ms = health->load_ms;
             out.estimated = health->quality != quality;
@@ -1361,7 +1402,7 @@ public:
         for (const auto& script : list_) if (!script->retired() && script->supports(platform, "musicUrl"))
             result.push_back(selection_locked(script, platform, wanted));
         std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
-            return std::tie(a.availability, a.latency_ms, a.file) < std::tie(b.availability, b.latency_ms, b.file);
+            return prefer_source(a, b);
         });
         return result;
     }
@@ -1412,7 +1453,7 @@ public:
             FixedSource choice; choice.file = file_key(script->path()); choice.name = script->info().name;
             long long verified_ms = 0, estimated_ms = 0;
             int estimates = 0;
-            for (const auto* platform : {"wy", "tx", "kw", "kg", "mg"}) {
+            for (const auto* platform : {"wy", "tx", "kw", "kg", "mg", "qs"}) {
                 if (!script->supports(platform, "musicUrl")) continue;
                 const auto score = selection_locked(script, platform, wanted);
                 if (score.availability >= 2 && std::find(manual_order_.begin(), manual_order_.end(), choice.file) == manual_order_.end()) continue;
@@ -1437,7 +1478,10 @@ public:
         const auto signature = detail::md5_hex(network);
         std::lock_guard<std::mutex> lock(mu_);
         if (!network_hash_.empty() && network_hash_ != signature) {
-            timings_.clear(); health_.clear(); song_failures_.clear(); platform_retry_at_.clear(); ++revision_; ++routing_revision_;
+            ++check_epoch_;
+            ++network_epoch_;
+            timings_.clear(); health_.clear(); song_failures_.clear(); platform_retry_at_.clear();
+            runtime_errors_.clear(); ++revision_; ++routing_revision_;
         }
         network_hash_ = signature;
     }
@@ -1448,6 +1492,7 @@ public:
             ",\"time\":" + std::to_string(std::time(nullptr)) + ",\"scripts\":[";
         {
             std::lock_guard<std::mutex> lock(mu_);
+            if (network_hash_ != detail::md5_hex(network)) return;
             bool first = true;
             for (const auto& script : list_) {
                 if (!first)
@@ -1490,6 +1535,7 @@ public:
         const auto age = static_cast<long long>(std::time(nullptr)) - root["time"].integer();
         if (age < 0 || age > 6 * 3600 || root["scripts"].size() > 256) return;
         std::lock_guard<std::mutex> lock(mu_);
+        if (root["network"].str() != network_hash_) return;
         for (const auto& row : root["scripts"].array) for (const auto& script : list_) {
             const auto file = file_key(script->path());
             if (row["file"].str() != file || row["hash"].str() != script->info().fingerprint || row["timings"].size() > 32) continue;
@@ -1694,7 +1740,7 @@ public:
             if (cases.size() == 1) std::stable_sort(scripts.begin(), scripts.end(), [&](const auto& a, const auto& b) {
                 const auto first = selection_locked(a, cases.front().platform, wanted);
                 const auto second = selection_locked(b, cases.front().platform, wanted);
-                return std::tie(first.availability, first.latency_ms, first.file) < std::tie(second.availability, second.latency_ms, second.file);
+                return prefer_source(first, second);
             });
         }
         std::atomic<size_t> next{0};
@@ -1769,6 +1815,7 @@ public:
                     }
                     if (stopped()) {
                         std::lock_guard<std::mutex> lock(mu_);
+                        if (epoch != check_epoch_.load()) return;
                         const auto found = health_.find(file);
                         if (found != health_.end()) {
                             const auto item = found->second.find(sample.platform);
@@ -1833,6 +1880,8 @@ private:
         auto& value = timings_[file][platform][quality];
         const auto smooth = [](int previous, int current) { return previous > 0 ? (previous * 3 + current + 2) / 4 : current; };
         if (success) {
+            // A prior session is only an estimate. Never promote old ready_ms after a new probe.
+            if (value.cached && (verified || ready_ms > 0 || load_ms > 0)) value = Timing{};
             if (resolve_ms > 0) value.resolve_ms = smooth(value.resolve_ms, resolve_ms);
             if (load_ms > 0) value.load_ms = smooth(value.load_ms, load_ms);
             if (ready_ms > 0) value.ready_ms = smooth(value.ready_ms, ready_ms);
@@ -1877,6 +1926,8 @@ private:
         auto result = selection_score(actual, health, exact, fallback, platform::ticks());
         result.file = file;
         result.name = script->info().name;
+        const int actual_tier = actual == "128k" ? 0 : actual == "320k" ? 1 : 2;
+        result.quality_loss = std::max(0, wanted - actual_tier);
         const auto retry = platform_retry_at_.find(file);
         if (retry != platform_retry_at_.end()) {
             const auto until = retry->second.find(platform);
@@ -2137,6 +2188,22 @@ public:
         return failed_;
     }
 
+    // 只调用已导入脚本明确声明的扩展能力，网络请求期间不持有音源集合锁。
+    bool metadata(const std::string& key, std::initializer_list<const char*> actions,
+                  const std::string& info, js::Value& result, std::string& error) {
+        std::vector<std::shared_ptr<Script>> scripts;
+        { std::lock_guard<std::mutex> lock(mu_); scripts = list_; }
+        for (const auto& script : scripts) {
+            if (net::cancelled()) break;
+            for (const char* action : actions) {
+                if (script->retired() || !script->supports(key, action)) continue;
+                if (script->metadata(key, action, info, result, error)) { error.clear(); return true; }
+                break;
+            }
+        }
+        if (error.empty()) error = "请先导入声明支持 " + key + " / " + *actions.begin() + " 的 LX 音源";
+        return false;
+    }
     bool supports(const std::string& key, const std::string& only_file = {}) const {
         std::lock_guard<std::mutex> lock(mu_);
         for (const auto& s : list_)
@@ -2155,15 +2222,18 @@ public:
                  const std::string& only_file = {}) {
         const int wanted = quality == "128k" ? 0 : quality == "flac" || quality == "flac24bit" ? 2 : 1;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        const auto fixed = smart_switch ? FixedSource{} : choose_fixed_source(wanted);
+        const auto fixed = (smart_switch || !only_file.empty()) ? FixedSource{} : choose_fixed_source(wanted);
         if (load_timing) load_timing->add(!only_file.empty() ? "手动选源：仅使用 " + route_file(only_file) :
-            smart_switch ? "智能路由：优先已验证，再按样本加载延迟排序；测速未知排后" : "固定音源：本次不自动切换其他脚本");
+            smart_switch ? "智能选源：优先已验证、匹配音质的源，综合启动耗时和近期稳定性" : "固定音源：本次不自动切换其他脚本");
         std::set<std::string> explained;
         const auto trace = [&](const Selection& rank, const std::string& status) {
             if (load_timing && explained.insert(rank.file).second) load_timing->add(route_file(rank.file) + " · " + rank.quality + " · " + status);
         };
+        uint64_t attempt_network = 0;
         const auto report = [&](const std::shared_ptr<Script>& script, const std::string& quality, const std::string& error, int resolve_ms = 0, int ready_ms = 0) {
             std::lock_guard<std::mutex> lock(mu_);
+            // Ignore completions from the previous connection, including A -> B -> A.
+            if (attempt_network != network_epoch_) return;
             const auto file = file_key(script->path());
             if (!removed_.count(file) && std::find(list_.begin(), list_.end(), script) != list_.end()) {
                 const bool verified = error.empty() && (load_timing ? load_timing->verified : bool(accept));
@@ -2195,12 +2265,14 @@ public:
         for (;;) {
             std::shared_ptr<Script> s;
             Selection score;
+            int eligible = 0;
             {
                 std::lock_guard<std::mutex> lock(mu_);
+                attempt_network = network_epoch_;
                 // 每次换源重新排序，不能继续使用检测完成前的旧候选顺序。
                 for (const auto& candidate : list_) {
                     if (!only_file.empty() && file_key(candidate->path()) != file_key(only_file)) continue;
-                    if (!smart_switch && file_key(candidate->path()) != fixed.file) continue;
+                    if (!smart_switch && only_file.empty() && file_key(candidate->path()) != fixed.file) continue;
                     if (candidate->retired() || !candidate->supports(key, "musicUrl") ||
                         attempted.count(file_key(candidate->path()))) continue;
                     const auto rank = selection_locked(candidate, key, wanted);
@@ -2210,15 +2282,17 @@ public:
                     if (rank.availability == 3) { trace(rank, "跳过：不支持当前音质"); continue; }
                     const auto failure = song_failures_.find(song_failure_key(rank.file, key, rank.quality, info_json));
                     if (only_file.empty() && failure != song_failures_.end() && platform::ticks() < failure->second.until) { skipped_song = true; trace(rank, "跳过：近期此歌曲失败，不影响其他歌曲"); continue; }
-                    if (!s || std::tie(rank.availability, rank.latency_ms, rank.file) <
-                        std::tie(score.availability, score.latency_ms, score.file)) { s = candidate; score = rank; }
+                    ++eligible;
+                    if (!s || prefer_source(rank, score)) { s = candidate; score = rank; }
                 }
             }
             if (!s) break;
             if (!smart_switch) last.clear();
             attempted.insert(score.file);
             if (load_timing) load_timing->add("尝试 " + route_file(score.file) + " · " + (score.availability == 0 ? "已验证" : "未验证") + " · " +
-                (score.latency_ms < 300001 ? std::to_string(score.latency_ms) + " ms" + (score.estimated ? "（历史 / 估算）" : "（样本）") : "未测速"));
+                (score.latency_ms < 300001 ? std::to_string(score.latency_ms) + " ms" + (score.estimated ? "（历史 / 估算）" : score.measured_start ? "（实际启动）" : "（样本）") : "未测速") +
+                (score.quality_loss ? " · 降至 " + score.quality : "") +
+                (score.reliability_cost ? " · 近期不稳定" : ""));
             if (net::cancelled()) { err = "取流已取消"; return false; }
             if (std::chrono::steady_clock::now() >= deadline) { last += !only_file.empty() ? "；所选音源解析超时" : smart_switch ? "；音源解析已达到 30 秒，尝试其他渠道" : "；固定音源解析超时"; break; }
             if (s->retired()) continue;
@@ -2227,14 +2301,19 @@ public:
             if (q.empty()) { last = s->info().name + ": 不支持所选音质或更低档位"; continue; }
             bool resolved;
             const auto begin = std::chrono::steady_clock::now();
-            const auto candidate_deadline = std::min(deadline, begin + std::chrono::seconds(15));
+            // Reserve time for alternates without parallel requests. Keep the full
+            // single-source budget for fixed/manual, unmeasured and slow connections.
+            const bool alternatives = smart_switch && only_file.empty() && eligible > 1;
+            const int resolve_budget = alternatives && score.availability == 0 && score.latency_ms < 2000
+                ? std::clamp(score.latency_ms * 3 + 1500, 4000, 7500) : 8000;
+            const auto candidate_deadline = std::min(deadline, begin + std::chrono::milliseconds(resolve_budget + 7000));
             const auto owner_cancelled = net::cancel_current;
             net::CancelScope candidate_budget([parent = owner_cancelled, candidate_deadline] {
                 return (parent && parent()) || std::chrono::steady_clock::now() >= candidate_deadline;
             });
             if (load_timing) { load_timing->ready_ms = 0; load_timing->verified = false; }
             {
-                const auto source_deadline = std::min(deadline, begin + std::chrono::seconds(8));
+                const auto source_deadline = std::min(deadline, begin + std::chrono::milliseconds(resolve_budget));
                 net::CancelScope time_limit([parent = net::cancel_current, source_deadline] {
                     return (parent && parent()) || std::chrono::steady_clock::now() >= source_deadline;
                 });
@@ -2292,6 +2371,7 @@ private:
     std::string preferences_error_;
     std::string preferences_file_;
     std::string network_hash_;
+    uint64_t network_epoch_ = 0;
     std::map<std::string, std::map<std::string, std::string>> runtime_errors_;
     std::map<std::string, Checks> health_;
     std::map<std::string, Timings> timings_;

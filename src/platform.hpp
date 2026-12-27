@@ -56,6 +56,22 @@ struct MediaEvent {
     std::string track{};
     std::vector<std::string> files{};
 };
+#ifdef __ANDROID__
+// 由 android_platform.cpp 通过 JNI 调系统 Intent 打开链接。
+bool android_open_url(const std::string& url);
+// 初始化 Android 平台桥（JNI 网络执行器、Activity 引用）；参数为 ANativeActivity*。
+void android_initialize(void* activity);
+void android_release();
+bool android_export(const std::string& path, std::string& error);
+void android_minimize();
+std::string android_legacy_preferences();
+bool android_copy_text(const std::string& text);
+std::array<int, 4> android_system_insets();
+bool android_network_changed();
+void android_set_wake(std::function<void()> wake);
+std::vector<MediaEvent> android_events();
+void android_publish(const std::string& title, const std::string& artist, long long position, long long duration, int state);
+#endif
 // 系统打开与拖放只接受本地路径 / file URI，不把外部地址当音乐搜索词或执行命令。
 std::string local_file_path(const std::string& value);
 std::vector<std::string> local_uri_list(const std::string& value);
@@ -758,9 +774,6 @@ inline std::string choose_music_folder(void* owner, const std::atomic<bool>& can
     CoUninitialize();
     if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED) && !cancelled.load()) error = "无法打开或读取文件选择结果，请直接粘贴路径";
     return selected;
-#elif defined(__ANDROID__)
-    (void)owner; (void)folder; (void)cancelled; (void)error; (void)kind; (void)multi;
-    return {};
 #else
     (void)owner;
     return choose_desktop_file(folder, cancelled, error, kind, multi);
@@ -778,7 +791,7 @@ inline std::string choose_js_file(void* owner, const std::atomic<bool>& cancelle
 // 音源脚本选择器（.js，一次可选多个）
 inline std::vector<std::string> choose_js_files(void* owner, const std::atomic<bool>& cancelled, std::string& error) {
     std::vector<std::string> out;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     choose_music_folder(owner, cancelled, error, /*folder=*/false, /*kind=*/2, &out);
 #else
     const auto single = choose_js_file(owner, cancelled, error);
@@ -790,6 +803,8 @@ inline bool open_browser(const std::string& url) {
 #ifdef _WIN32
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", widen(url).c_str(),
         nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+#elif defined(__ANDROID__)
+    return android_open_url(url);
 #else
     return run_process({"xdg-open", url}) == 0;
 #endif
@@ -946,6 +961,16 @@ inline int install_deb(const std::string& path, const std::string& log_path) {
     while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+#elif defined(__ANDROID__)
+// Android 通过应用商店更新，不提供自更新安装能力；保留接口让业务层可编译。
+inline std::string sha256_file(const std::string&) { return {}; }
+inline bool deb_installer_available() { return false; }
+enum class PackageChannel { Portable, Apt, Dnf, Pacman };
+inline PackageChannel package_channel() { return PackageChannel::Portable; }
+inline const char* package_suffix(PackageChannel = PackageChannel::Portable) { return ""; }
+inline const char* package_update_command(PackageChannel) { return ""; }
+inline int install_deb(const std::string&, const std::string&) { return -1; }
+inline bool launch_installer(const std::string&) { return false; }
 #endif
 inline bool open_folder(const std::string& path) {
     std::error_code ec;
@@ -953,6 +978,9 @@ inline bool open_folder(const std::string& path) {
 #ifdef _WIN32
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", widen(path).c_str(),
         nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+#elif defined(__ANDROID__)
+    (void)path;
+    return false;
 #else
     return run_process({"xdg-open", path}) == 0;
 #endif

@@ -2,6 +2,19 @@
 
 [返回首页](../README.md)
 
+## 内置 LX 脚本
+
+桌面与 Android 共用 `cmake/BundleLx.cmake`。首次配置由 Python 3.10+ 下载并缓存 [hebijunge 的六源合一 v1.7.5](https://github.com/hebijunge/musicfree-plugins/blob/e3c5aa21db1e0080ca4bbc7091d6ad191f7f12e1/plugins/lx.plugin.js)，校验通过后嵌入播放器。构建期间不会执行该脚本。订阅更新仅影响运行时的本地副本。
+
+- 固定提交为 `e3c5aa21db1e0080ca4bbc7091d6ad191f7f12e1`。
+- 文件 SHA-256 为 `4f3075664e6622bf2f9f245ad21d35d5b0933c891c0f7f33047ec69ce7b19628`。
+- 离线提供此文件时，桌面 CMake 配置传入 `-DAINO_LX_BUNDLE_FILE=完整路径`，Android 打包前设置同名环境变量。两种方式都校验原始文件，需保留换行和编码。
+
+## Android
+
+使用 [aino Android 打包工程](../android/README.md)，在仓库根目录执行 `python android/build_apk.py --doctor` 检查环境，再执行 `python android/build_apk.py`。安卓解码使用 miniaudio 和 MediaCodec，无需下方桌面 FFmpeg 构建步骤。
+
+## Windows 和 Linux
 
 先编译精简解码器，再构建播放器。解码器源码固定为 FFmpeg 8.1.3，从官网获取并校验 SHA-256；构建时需要 Python 3.10.12+、GCC、GNU make 和 Bash。Windows 可用 MSYS2 UCRT64，或 MinGW-w64 + Git Bash。只在构建时下载源码，播放器运行时不会下载解码组件。
 
@@ -92,7 +105,9 @@ node --check providers/netease.js  # 修改哪个 JS 就检查哪个；Node 仅�
 
 ## 发布流程
 
-`CMakeLists.txt` 中的项目版本是版本号来源。仅在明确要求发布新版本时运行回归，普通提交不触发 CI。推送对应 `v*` 标签后，`release.yml` 执行 Windows、Ubuntu/Debian、Fedora/RPM、Arch 四项验证；四项成功后发布 Windows 安装器、deb、rpm、Arch 包、FFmpeg 官方原始源码包、构建信息、许可及 `SHA256SUMS.txt`。各任务使用嵌入解码器，Linux 包还在清除 `DISPLAY` 的独立 Weston 会话中验证安装和启动，并拒绝链接 X11 的主程序。项目版本如 `0.2.9` 对应标签 `v0.2.9`，标签与程序版本不符或缺少内置解码器会中止发布；不会覆盖旧版标签或安装包。
+同步更新 `CMakeLists.txt`、`android/project.json` 的 `version_name` 和发布说明，并递增 Android 的 `version_code`。Android 作业按标签检出，核对版本、APK 签名、清单、DEX 和 ARM64 共享库。APK 和桌面资产一起写入校验清单。目前 Android 构建使用临时调试签名，文件名标注 `preview`，不能保证不同构建之间覆盖安装。
+
+`CMakeLists.txt` 中的项目版本是版本号来源。仅在明确要求发布新版本时运行回归，普通提交不触发 CI。推送对应 `v*` 标签后，`release.yml` 执行 Windows、Ubuntu/Debian、Fedora/RPM、Arch 四项桌面验证，同时调用 `android-build.yml` 打包 Android ARM64。五项均成功后发布 Android 预览 APK、Windows 安装器、deb、rpm、Arch 包、FFmpeg 官方原始源码包、构建信息、许可及 `SHA256SUMS.txt`。各任务使用嵌入解码器，Linux 包还在清除 `DISPLAY` 的独立 Weston 会话中验证安装和启动，并拒绝链接 X11 的主程序。项目版本如 `0.2.9` 对应标签 `v0.2.9`，标签与程序版本不符或缺少内置解码器会中止发布；不会覆盖旧版标签或安装包。
 
 发布配置显式设置 `AINO_RELEASE_PROFILE=windows|linux|rpm|arch`，同时要求 `AINO_BUILD_TESTS=ON` 和 `AINO_BUNDLE_FFMPEG=ON`。配置阶段生成 `release-test-manifest.txt`，必需依赖或测试缺失即失败，不再只靠 `ctest --no-tests=error` 判断集合完整。验收职责如下：
 

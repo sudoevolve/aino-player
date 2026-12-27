@@ -51,6 +51,7 @@ struct Request {
     size_t max_body = 8u * 1024 * 1024;
     std::string method{};
     bool script_transport_compatibility = false;
+    std::function<bool(const char*, size_t, long long)> stream{};
 };
 
 namespace android_bridge {
@@ -142,6 +143,11 @@ inline AudioProbe probe_audio(const std::string& url, const std::vector<std::str
     const auto slash = resp.content_range.find('/');
     if (slash != std::string::npos) {
         try { out.total_bytes = std::stoll(resp.content_range.substr(slash + 1)); } catch (...) {}
+    } else if (resp.status == 200) {
+        for (const auto& field : resp.headers) if (field.first == "content-length") {
+            try { out.total_bytes = std::max(0LL, std::stoll(field.second)); } catch (...) {}
+            break;
+        }
     }
     const bool status_ok = resp.status == 200 || resp.status == 206;
     const bool bytes_ok = !resp.body.empty() && audio_prefix(resp.body.data(), resp.body.size());
@@ -167,40 +173,35 @@ inline bool download(const std::string& url, const std::string& path, const std:
     req.headers = headers;
     req.timeout_ms = timeout_ms;
     req.follow_redirects = true;
-    req.max_body = 64u * 1024u * 1024u;
+    err.clear();
+    req.max_body = 4096;
     req.method = "GET";
     req.script_transport_compatibility = true;
-    const Response resp = execute(req);
-    if (cancel.load() || net::cancelled()) {
-        err = "已取消";
-        return false;
+    // OkHttp 同步回调分块写入，避免将整个音频放进 Java 堆或截断无损文件。
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(nullptr, &std::fclose);
+    if (!sink) {
+        file.reset(platform::fopen(path, "wb"));
+        if (!file) { err = "无法创建临时文件"; return false; }
     }
-    if (!resp.error.empty() || (resp.status != 200 && resp.status != 206) || resp.body.empty()) {
-        err = !resp.error.empty() ? resp.error : ("下载失败 HTTP " + std::to_string(resp.status));
-        return false;
-    }
-    if (sink) {
-        if (!sink(resp.body.data(), resp.body.size())) {
-            err = "音频流已停止";
+    long long received = 0;
+    req.stream = [&](const char* data, size_t size, long long total) {
+        if (cancel.load() || net::cancelled()) return false;
+        if (sink ? !sink(data, size) : std::fwrite(data, 1, size, file.get()) != size) {
+            err = "音频流已停止或写入失败";
             return false;
         }
-        if (progress) progress(static_cast<long long>(resp.body.size()), static_cast<long long>(resp.body.size()));
+        received += static_cast<long long>(size);
+        if (progress) progress(received, std::max(0LL, total));
         return true;
-    }
-    std::FILE* file = platform::fopen(path, "wb");
-    if (!file) {
-        err = "无法创建临时文件";
-        return false;
-    }
-    const size_t written = std::fwrite(resp.body.data(), 1, resp.body.size(), file);
-    const bool closed = std::fclose(file) == 0;
-    if (written != resp.body.size() || !closed) {
-        platform::remove(path);
-        err = "文件写入失败";
-        return false;
-    }
-    if (progress) progress(static_cast<long long>(written), static_cast<long long>(written));
-    return true;
+    };
+    const Response resp = execute(req);
+    const bool closed = !file || std::fclose(file.release()) == 0;
+    if (cancel.load() || net::cancelled()) err = "已取消";
+    else if (!closed) err = "文件写入失败";
+    else if (!resp.error.empty() && err.empty()) err = resp.error;
+    else if (!received || (resp.status != 200 && resp.status != 206)) err = "下载失败 HTTP " + std::to_string(resp.status);
+    if (!err.empty() && !sink) platform::remove(path);
+    return err.empty();
 }
 
 }  // namespace net

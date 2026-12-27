@@ -1,4 +1,5 @@
 #include "../src/library.hpp"
+#include "../src/touch_layout.hpp"
 #include "../src/lx_subscription.hpp"
 #include "../src/webdav.hpp"
 #include "../src/login.h"
@@ -121,8 +122,11 @@ int main(int argc, char** argv) {
             int(music::Source::Bilibili) == 4 && int(music::Source::Local) == 5,
             "source ids keep their historical values so old playlists do not switch platforms");
         static_assert(int(music::Source::Local) < music::kSourceCount, "Local must stay a valid array index");
-        static_assert(music::kPlatformCount == 6 && int(music::Source::Kuwo) == 2 && int(music::Source::Kugou) == 6 &&
-            int(music::Source::Migu) == 7, "platform IDs remain stable when restoring and extending catalogs");
+        static_assert(music::kDiscoveryCount == 6 && music::kPlaylistPlatforms.size() == 5 &&
+            music::discovery_site(8) >= 0 && music::discovery_source(music::discovery_site(8)) == music::Source::Qishui &&
+            music::discovery_site(3) < 0, "Discovery stores stable IDs independently of playlist support");
+        static_assert(music::kPlatformCount == 7 && int(music::Source::Kuwo) == 2 && int(music::Source::Kugou) == 6 &&
+            int(music::Source::Migu) == 7 && int(music::Source::Qishui) == 8, "platform IDs remain stable when restoring and extending catalogs");
         check(Md5Hex("") == "d41d8cd98f00b204e9800998ecf8427e" && Md5Hex("abc") == "900150983cd24fb0d6963f7d28e17f72", "MD5 protocol vectors");
         const auto signed_query = wbi_query({{"foo", "a!b(c)*'"}, {"bar", "空 格"}}, "key", 123);
         check(signed_query.rfind("bar=%E7%A9%BA%20%E6%A0%BC&foo=abc&wts=123&w_rid=", 0) == 0, "WBI sorting encoding and character filtering");
@@ -357,6 +361,50 @@ int main(int argc, char** argv) {
             score = lx::Engine::selection_score("flac", &health, nullptr, nullptr, 1000);
             check(score.availability == 1 && score.latency_ms == 135 && score.estimated,
                 "lower quality success estimates latency without verifying an unmeasured quality");
+
+            timing.ready_ms = 610;
+            auto actual = lx::Engine::selection_score("320k", nullptr, &timing, nullptr, 1000);
+            check(actual.measured_start && actual.latency_ms == 610 && !actual.estimated,
+                "verified playback startup replaces a quicker probe for ranking");
+            auto alternate = actual;
+            alternate.latency_ms = 800;
+            timing.failed_songs.insert("one");
+            const auto degraded = lx::Engine::selection_score("320k", nullptr, &timing, nullptr, 1000);
+            check(lx::Engine::prefer_source(alternate, degraded) && degraded.latency_ms == 610,
+                "a recent failure changes priority without changing displayed timing");
+            const auto recovered = lx::Engine::selection_score("320k", nullptr, &timing, nullptr, 60900);
+            check(lx::Engine::prefer_source(recovered, alternate), "stability penalty expires after one minute");
+            alternate.quality_loss = 1;
+            alternate.latency_ms = 40;
+            check(lx::Engine::prefer_source(actual, alternate), "verified matching quality beats a faster downgrade");
+            alternate.quality_loss = 0;
+            alternate.estimated = true;
+            alternate.latency_ms = 590;
+            check(lx::Engine::prefer_source(actual, alternate), "a close estimate cannot displace measured startup");
+            timing.cached = true;
+            timing.verified = false;
+            const auto cached = lx::Engine::selection_score("320k", nullptr, &timing, nullptr, 61000);
+            check(cached.estimated && !cached.measured_start && cached.availability == 1,
+                "restored timing does not count as a verified playback on the current network");
+        }
+        {
+            using player::ui::touch_layout;
+            const auto portrait = touch_layout(390, 780, true);
+            check(!portrait.landscape && portrait.rail == 0 && !portrait.split && portrait.roomy,
+                  "portrait retains bottom navigation and full-width listening panel");
+            for (float height : {320.f, 499.f, 500.f, 600.f, 780.f}) {
+                const auto wide = touch_layout(840, height, true);
+                check(wide.landscape && wide.rail >= 60 && wide.bar == 64 && wide.split,
+                      "a tall Android landscape window still gets the landscape player");
+                check(wide.panel >= 300 && 840 - wide.panel - wide.rail >= 420,
+                      "side-by-side controls keep a usable content width");
+                check(wide.compact == (height < 500), "only header density depends on height");
+            }
+            const auto narrow = touch_layout(640, 332, true);
+            check(narrow.landscape && !narrow.split && narrow.panel + narrow.rail == 640,
+                  "narrow landscape keeps the rail without squeezing two panels together");
+            check(!touch_layout(840, 420, false).split && !touch_layout(450, 580, true).landscape,
+                  "closing a panel or resizing into portrait releases the second column");
         }
         library::Library lib;
         {

@@ -30,6 +30,7 @@ struct Profile {
     std::string nickname;
     std::vector<Playlist> playlists;
     std::string error;
+    bool needs_login = false;
     bool ok() const { return error.empty(); }
 };
 
@@ -83,7 +84,7 @@ inline Profile fetch_profile(const std::string& cookie, const std::string& uin_r
     Profile p;
     p.uin = clean_uin(uin_raw);
     if (cookie.empty() || p.uin.empty()) {
-        p.error = "未登录";
+        p.needs_login = true; p.error = "请先连接账号";
         return p;
     }
     const std::string url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=" + p.uin +
@@ -91,17 +92,21 @@ inline Profile fetch_profile(const std::string& cookie, const std::string& uin_r
                             "&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
     const net::Response r = net::get(url, qq_headers(cookie), timeout_ms);
     if (!r.ok()) {
-        p.error = "歌单接口失败（HTTP " + std::to_string(r.status) + "）";
+        p.needs_login = r.status == 401;
+        p.error = p.needs_login ? "登录信息已失效，请重新连接" : r.status <= 0 ?
+            "连接失败，请检查网络后重试" : "暂时无法获取歌单（HTTP " + std::to_string(r.status) + "），请稍后重试";
         return p;
     }
     js::Value root;
     if (!js::parse(r.body, root, true)) {
-        p.error = "歌单返回不是 JSON：" + snippet(r.body);
+        p.error = "歌单接口返回格式异常，请稍后重试";
         return p;
     }
-    const int code = root["code"].int_value();
+    const int code = root["code"].int_value(-1);
     if (code != 0) {
-        p.error = "歌单接口返回 code " + std::to_string(code) + "（多半是登录过期，重新登录一次）";
+        p.needs_login = code == 1000 || code == -1000 || code == 401;
+        p.error = p.needs_login ? "登录信息未通过验证，请重新连接" :
+            "获取歌单失败（代码 " + std::to_string(code) + "），请稍后重试";
         return p;
     }
     // 字段名和网上老教程写的不是一套：现在返回的是 diss_name / diss_cover / song_cnt / dirid，
@@ -123,7 +128,9 @@ inline Profile fetch_profile(const std::string& cookie, const std::string& uin_r
         if (pl.count <= 0) continue;   // QZone背景音乐 / 本地上传 这类空占位
         p.playlists.push_back(std::move(pl));
     }
-    if (p.playlists.empty()) p.error = "这个账号下没有自建歌单（收藏的歌单不在这里）";
+    // A successful response may have a genuinely empty playlist array.
+    if (!list.is_array() || (p.playlists.empty() && (list.size() || p.nickname.empty())))
+        p.error = "未能确认 QQ 音乐账号或歌单信息，请重新连接";
     return p;
 }
 

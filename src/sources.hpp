@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -43,14 +44,15 @@ namespace music {
 //
 // 数值故意留空洞（Bilibili 仍是 4、Local 仍是 5）：资料库把 source 存成 int，
 // 重排数值会让老歌单串源。恢复平台使用原编号，新平台只在末尾追加。
-enum class Source { Netease = 0, QQ = 1, Kuwo = 2, Bilibili = 4, Local = 5, Kugou = 6, Migu = 7 };
-constexpr int kSourceCount = 8;  // Migu = 7，3 保留空位。
+enum class Source { Netease = 0, QQ = 1, Kuwo = 2, Bilibili = 4, Local = 5, Kugou = 6, Migu = 7, Qishui = 8 };
+constexpr int kSourceCount = 9;  // Qishui = 8，3 保留空位。
 
 // 平台身份与能力在这里集中登记；协议 URL 和响应解析归 providers/*.js。
 struct PlatformInfo {
     Source source;
     const char *name, *key, *lx_key;
-    bool discovery, script_playback;
+    bool playlist_catalog, script_playback;
+    constexpr bool discovery() const { return playlist_catalog || source == Source::Qishui; }
 };
 inline constexpr PlatformInfo kPlatformInfo[] = {
     {Source::Netease, "网易云", "netease", "wy", true, false},
@@ -58,6 +60,7 @@ inline constexpr PlatformInfo kPlatformInfo[] = {
     {Source::Kuwo, "酷我", "kuwo", "kw", true, true},
     {Source::Kugou, "酷狗", "kugou", "kg", true, true},
     {Source::Migu, "咪咕", "migu", "mg", true, true},
+    {Source::Qishui, "汽水", "qishui", "qs", false, true},
     {Source::Bilibili, "B 站", "bilibili", nullptr, false, false},
 };
 constexpr int kPlatformCount = int(sizeof(kPlatformInfo) / sizeof(kPlatformInfo[0]));
@@ -66,12 +69,27 @@ inline constexpr auto kPlatforms = [] {
     for (int i = 0; i < kPlatformCount; ++i) out[i] = kPlatformInfo[i].source;
     return out;
 }();
-constexpr int kDiscoveryCount = [] { int n = 0; for (const auto& p : kPlatformInfo) if (p.discovery) ++n; return n; }();
+constexpr int kDiscoveryCount = [] { int n = 0; for (const auto& p : kPlatformInfo) if (p.discovery()) ++n; return n; }();
 inline constexpr auto kDiscoveryPlatforms = [] {
     std::array<Source, kDiscoveryCount> out{}; int n = 0;
-    for (const auto& p : kPlatformInfo) if (p.discovery) out[n++] = p.source;
+    for (const auto& p : kPlatformInfo) if (p.discovery()) out[n++] = p.source;
     return out;
 }();
+inline constexpr auto kPlaylistPlatforms = [] {
+    constexpr int count = [] { int n = 0; for (const auto& p : kPlatformInfo) if (p.playlist_catalog) ++n; return n; }();
+    std::array<Source, count> out{};
+    int n = 0;
+    for (const auto& p : kPlatformInfo) if (p.playlist_catalog) out[n++] = p.source;
+    return out;
+}();
+inline constexpr int discovery_site(long long source_id) {
+    for (int i = 0; i < kDiscoveryCount; ++i)
+        if (int(kDiscoveryPlatforms[i]) == source_id) return i;
+    return -1;
+}
+inline constexpr Source discovery_source(int site) {
+    return kDiscoveryPlatforms[site >= 0 && site < kDiscoveryCount ? site : 0];
+}
 inline const PlatformInfo* platform_info(Source source) {
     for (const auto& p : kPlatformInfo) if (p.source == source) return &p;
     return nullptr;
@@ -85,8 +103,7 @@ inline bool script_platform(Source source) { const auto* p = platform_info(sourc
 //   JsSource：第三方音源脚本（落雪/六音这类），免登录、能到无损，但随时可能失效
 //   Builtin ：自带接口（providers/*.js + C++ 兜底），可登录、音质上限由账号决定
 //
-// 检索/榜单只有 Builtin 能提供 —— 音源脚本的契约只有 musicUrl/pic/lyric，
-// 它不负责"从哪找歌"。这个区分以前被藏起来了，是 UI 混乱的根源。
+// 大多数平台由自带接口检索。汽水依赖 LX 脚本额外声明的搜索能力。
 enum class Lane { JsSource = 0, Builtin = 1 };
 constexpr int kLaneCount = 2;
 
@@ -112,7 +129,7 @@ struct CatalogTarget {
 
 struct Variant {  // 某一首歌在某个源上的一条结果
     Source source = Source::Netease;
-    Lane lane = Lane::Builtin;  // 这条结果由哪条渠道产出（检索永远是 Builtin）
+    Lane lane = Lane::Builtin;  // 检索结果的来源渠道
     std::string id;
     std::string title;
     std::string artist;
@@ -156,7 +173,7 @@ struct Track {  // 合并后的"同一首歌"
 
 struct SourceReport {
     Source source = Source::Netease;
-    Lane lane = Lane::Builtin;  // 检索渠道：目前恒为 Builtin（音源脚本不提供检索）
+    Lane lane = Lane::Builtin;
     bool ok = false;
     bool pending = false, has_more = false;
     int count = 0;
@@ -544,6 +561,47 @@ inline std::vector<Variant> search_platform(Source src, const std::string& keywo
     prov::ExecutionTime budget(timeout_ms);
     prov::Host::instance().set_credentials(st.netease_cookie, st.qq_cookie);
     std::vector<Variant> out;
+    if (src == Source::Qishui) {
+        if (!st.lane_enable[int(Lane::JsSource)]) { err = "汽水搜索需要启用第三方音源"; return {}; }
+        auto& engine = lx::Engine::instance();
+        while (engine.restoring() && !net::cancelled()) platform::sleep_ms(20);
+        if (net::cancelled()) { err = "汽水搜索已取消或超时"; return {}; }
+        const auto query = lx::detail::js_quote(keyword);
+        const int count = std::clamp(limit, 1, 30);
+        const auto info = "{\"keyword\":" + query + ",\"q\":" + query + ",\"page\":" +
+            std::to_string(1LL + std::max(0, page)) + ",\"limit\":" + std::to_string(count) + "}";
+        js::Value response;
+        if (!engine.metadata("qs", {"search", "musicSearch", "searchMusic"}, info, response, err)) return {};
+        const auto& rows = response.is_array() ? response : response["list"];
+        if (!rows.is_array()) { err = "汽水音源未返回歌曲列表"; return {}; }
+        std::set<std::string> ids;
+        for (const auto& row : rows.array) {
+            Variant v;
+            v.source = src;
+            v.lane = Lane::JsSource;
+            v.id = catalog_id(row["meta"]["qs"]["id"]);
+            if (v.id.empty()) v.id = catalog_id(row["id"]);
+            if (v.id.empty()) v.id = catalog_id(row["songmid"]);
+            v.title = text::decode_entities(row["name"].str(row["title"].str()));
+            if (v.id.empty() || v.title.empty() || !ids.insert(v.id).second) continue;
+            v.artist = text::decode_entities(row["singer"].str(row["artist"].str()));
+            v.album = text::decode_entities(row["albumName"].str(row["album"].str()));
+            v.cover_url = row["img"].str(row["artwork"].str(row["meta"]["picture"].str()));
+            int minutes = 0, seconds = 0;
+            const auto interval = row["interval"].str();
+            const auto split = interval.find(':');
+            if (split > 0 && split <= 5 && split + 3 == interval.size()) {
+                const char* colon = interval.data() + split;
+                const auto m = std::from_chars(interval.data(), colon, minutes);
+                const auto s = std::from_chars(colon + 1, colon + 3, seconds);
+                if (m.ptr == colon && s.ptr == colon + 3 && minutes >= 0 && minutes < 35000 && seconds >= 0 && seconds < 60)
+                    v.duration_ms = (minutes * 60 + seconds) * 1000;
+            }
+            out.push_back(std::move(v));
+            if (int(out.size()) == count) break;
+        }
+        return out;
+    }
     if (!search_via_provider(src, keyword, limit, page, out, err) && err.empty())
         err = std::string(source_name(src)) + " 平台脚本未加载，请检查 providers 目录";
     return out;
@@ -907,6 +965,7 @@ inline SearchResult run_search(const std::string& keyword, const Settings& st, i
     background::ThreadGroup workers;
     for (int i = 0; i < kSourceCount; ++i) {
         job->reports[size_t(i)].source = Source(i);
+        if (Source(i) == Source::Qishui) job->reports[size_t(i)].lane = Lane::JsSource;
         // 历史平台编号只留空位，不参与检索
         if (!is_platform(Source(i)) && Source(i) != Source::Local) {
             job->reports[size_t(i)].pending = false;
@@ -922,15 +981,17 @@ inline SearchResult run_search(const std::string& keyword, const Settings& st, i
             std::string error;
             std::vector<Variant> got;
             const int source_page = pages ? (*pages)[size_t(i)] : page;
+            // The qs extension advances its cursor by 20 even when the display page is smaller.
+            const int page_size = Source(i) == Source::Qishui ? 20 : limit_per_source;
             const auto began = clock::now();
             try {
                 if (i == int(Source::Bilibili)) got = search_bilibili(keyword, limit_per_source, 8000, error, source_page);
-                else if (is_platform(Source(i))) got = search_platform(Source(i), keyword, limit_per_source, 8000, error, st, source_page);
+                else if (is_platform(Source(i))) got = search_platform(Source(i), keyword, page_size, 8000, error, st, source_page);
             } catch (...) { error = "适配器异常"; }
             std::lock_guard<std::mutex> lock(job->m);
             auto& report = job->reports[size_t(i)];
             report.pending = false; report.count = int(got.size()); report.ok = !got.empty() || error.empty(); report.err = error;
-            report.has_more = int(got.size()) >= limit_per_source;
+            report.has_more = int(got.size()) >= page_size;
             report.ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - began).count());
             job->per_source[size_t(i)] = std::move(got);
             job->finished[size_t(i)] = 1; ++job->done; job->cv.notify_all();
@@ -1394,6 +1455,10 @@ inline std::string lx_music_info(const Variant& v, const char* key) {
             s += lx::detail::js_quote(h.first) + ":{\"hash\":" + lx::detail::js_quote(h.second) + "}";
         }
         s += "}";
+    } else if (v.source == Source::Qishui) {
+        const auto id = lx::detail::js_quote(v.id);
+        s += ",\"id\":" + id + ",\"meta\":{\"qs\":{\"id\":" + id + "},\"picture\":" +
+            lx::detail::js_quote(v.cover_url) + "}";
     } else if (v.source == Source::Migu) {
         s += ",\"copyrightId\":" + lx::detail::js_quote(v.native_id);
     }

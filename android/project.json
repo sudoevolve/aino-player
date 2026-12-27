@@ -1,0 +1,14 @@
+{
+  "name": "Aino Player",
+  "application_id": "com.aino.player",
+  "version_name": "0.5.9",
+  "version_code": 59,
+  "sources": [
+    "src/android_main.cpp",
+    "src/android_platform.cpp",
+    "src/cover_decode.cpp",
+    "src/audio.cpp",
+    "src/login.cpp"
+  ],
+  "apk_name": "aino-player"
+}

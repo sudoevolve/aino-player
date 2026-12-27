@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       platform:
-        description: Build both to publish; a single platform only uploads validated artifacts
+        description: Select both desktop targets to publish all packages including Android. A single target uploads artifacts only.
         required: true
         default: both
         type: choice
@@ -202,8 +202,13 @@ jobs:
           name: linux-arch
           path: dist/*.pkg.tar.zst
           if-no-files-found: error
+  android:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'both'
+    uses: ./.github/workflows/android-build.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
   publish:
-    needs: [windows, linux, rpm, arch]
+    needs: [windows, linux, rpm, arch, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -221,6 +226,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum *.exe *.deb *.rpm *.pkg.tar.zst *.tar.xz FFmpeg-BUILD-*.txt LICENSE.FFmpeg.txt > SHA256SUMS.txt
+          mv aino-player.apk "aino-player-$RELEASE_TAG-android-arm64-preview.apk"
+          sha256sum *.apk *.exe *.deb *.rpm *.pkg.tar.zst *.tar.xz FFmpeg-BUILD-*.txt LICENSE.FFmpeg.txt > SHA256SUMS.txt
           cd ..
-          gh release create "$RELEASE_TAG" dist/*.exe dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.tar.xz dist/FFmpeg-BUILD-*.txt dist/LICENSE.FFmpeg.txt dist/SHA256SUMS.txt --verify-tag --title "aino player $RELEASE_TAG" --notes-file docs/RELEASE_NOTES.md --latest
+          gh release create "$RELEASE_TAG" dist/*.apk dist/*.exe dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.tar.xz dist/FFmpeg-BUILD-*.txt dist/LICENSE.FFmpeg.txt dist/SHA256SUMS.txt --verify-tag --title "aino player $RELEASE_TAG" --notes-file docs/RELEASE_NOTES.md --latest

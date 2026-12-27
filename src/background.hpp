@@ -54,7 +54,7 @@ public:
         } catch (...) { threads_.pop_back(); throw; }
     }
     size_t size() const { return threads_.size(); }
-    void join() { for (auto& thread : threads_) if (thread.joinable()) thread.join(); }
+    void join() { for (auto& thread : threads_) if (thread.joinable()) thread.join(); threads_.clear(); }
 private:
     std::vector<std::thread> threads_;
 };

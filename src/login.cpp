@@ -31,6 +31,10 @@
 #include <cwchar>
 
 namespace login {
+#ifdef __ANDROID__
+// Android 不启动外部 Chromium 调试会话：只保留手动粘贴 Cookie 的解析与状态查询。
+State& state(Site s) { static State states[kSiteCount]; return states[int(s)]; }
+#else
 namespace {
 #ifdef _WIN32
 using Socket = SOCKET;
@@ -680,6 +684,7 @@ void run_manual(Site site, bool launch_browser) {
 }
 } // namespace
 State& state(Site s) { return states[int(s)]; }
+#endif
 bool parse_credentials(Site site, const std::string& input, std::string& cookie, std::string& uid, std::string& error) {
     cookie.clear(); uid.clear(); error.clear();
     js::Value root;
@@ -704,6 +709,23 @@ bool parse_credentials(Site site, const std::string& input, std::string& cookie,
     }
     return true;
 }
+#ifdef __ANDROID__
+void start(Site site, bool) {
+    auto& s = state(site);
+    std::lock_guard<std::mutex> lock(s.m);
+    s.note = "Android 请在“设置 → 音乐账户”连接账号";
+    s.done.store(true);
+}
+void start_browser(Site site, BrowserOptions) { start(site, false); }
+void cancel(Site) {}
+void forget(Site site) {
+    auto& s = state(site);
+    std::lock_guard<std::mutex> lock(s.m);
+    s.cookie.clear(); s.uid.clear(); s.portal_url.clear(); s.note = "已清除登录信息";
+    s.return_requested.store(false);
+}
+void shutdown() {}
+#else
 static void begin_work(Site site, std::function<void()> action) {
     std::lock_guard<std::mutex> lock(worker_mutex);
     auto& s = state(site);
@@ -742,4 +764,5 @@ void shutdown() {
     for (auto& c : cancelled) c.store(true);
     for (auto& w : workers) if (w.joinable()) w.join();
 }
+#endif
 } // namespace login

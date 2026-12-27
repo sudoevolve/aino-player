@@ -25,13 +25,21 @@
 #ifdef AINO_BUNDLED_FFMPEG
 #include "aino_ffmpeg_data.hpp"
 #endif
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaExtractor.h>
+#include <media/NdkMediaFormat.h>
+#endif
 
 namespace audio {
 #if defined(AINO_BUNDLED_FFMPEG) && !defined(_WIN32)
 extern "C" const unsigned char aino_ffmpeg_start[], aino_ffmpeg_end[];
 #endif
 std::string decoder_info() {
-#ifdef AINO_BUNDLED_FFMPEG
+#if defined(__ANDROID__)
+    return "Android MediaCodec + miniaudio (MP3/FLAC/WAV 流式解码，AAC/M4A/OGG/WebM 经系统解码)";
+#elif defined(AINO_BUNDLED_FFMPEG)
     return std::string("FFmpeg ") + embedded::version + " (embedded, " + std::to_string(embedded::size / 1024) + " KiB, LGPL 2.1+)";
 #else
     return "开发构建未内置 FFmpeg；AAC/M4A 使用系统 FFmpeg";
@@ -83,7 +91,9 @@ static std::string ffmpeg_path([[maybe_unused]] std::string &error) {
 #endif
 }
 std::string decoder_license() {
-#ifdef AINO_BUNDLED_FFMPEG
+#ifdef __ANDROID__
+    return "Android MediaCodec (system decoder) + miniaudio (public domain / MIT-0).\n";
+#elif defined(AINO_BUNDLED_FFMPEG)
     return embedded::notice;
 #else
     return "No embedded FFmpeg. See the license of your external decoder.\n";
@@ -110,6 +120,153 @@ MediaInfo inspect_mp3(const std::string& path) {
     ma_decoder_uninit(&decoder);
     return mi;
 }
+#ifdef __ANDROID__
+// 用系统 MediaExtractor + MediaCodec 将 AAC/M4A/WebM/OGG 等容器解码为 16-bit 立体声 WAV，
+// 供 miniaudio 直接播放。输出统一为 48k 之外的原始采样率、2 声道、s16le。
+static bool android_decode_to_wav(const std::string& path, const std::string& output, const std::function<bool()>& cancelled) {
+    AMediaExtractor* extractor = AMediaExtractor_new();
+    if (!extractor) return false;
+    struct ExtractorGuard { AMediaExtractor* value; ~ExtractorGuard() { AMediaExtractor_delete(value); } } extractor_guard{extractor};
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const auto status = AMediaExtractor_setDataSourceFd(extractor, fd, 0, platform::file_size(path));
+    ::close(fd);
+    if (status != AMEDIA_OK) return false;
+    const size_t track_count = AMediaExtractor_getTrackCount(extractor);
+    int audio_track = -1;
+    AMediaFormat* track_format = nullptr;
+    for (size_t i = 0; i < track_count; ++i) {
+        AMediaFormat* format = AMediaExtractor_getTrackFormat(extractor, i);
+        if (!format) continue;
+        const char* mime = nullptr;
+        if (AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime) && mime && std::strncmp(mime, "audio/", 6) == 0) {
+            audio_track = int(i); track_format = format; break;
+        }
+        AMediaFormat_delete(format);
+    }
+    if (audio_track < 0 || !track_format) return false;
+    struct FormatGuard { AMediaFormat* value; ~FormatGuard() { if (value) AMediaFormat_delete(value); } } format_guard{track_format};
+    const char* mime = nullptr;
+    if (!AMediaFormat_getString(track_format, AMEDIAFORMAT_KEY_MIME, &mime) || !mime) return false;
+    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    if (!codec) return false;
+    struct CodecGuard {
+        AMediaCodec* value; bool started = false;
+        ~CodecGuard() { if (started) AMediaCodec_stop(value); AMediaCodec_delete(value); }
+    } codec_guard{codec};
+    if (AMediaCodec_configure(codec, track_format, nullptr, nullptr, 0) != AMEDIA_OK) return false;
+    AMediaFormat_delete(track_format); format_guard.value = nullptr;
+    if (AMediaCodec_start(codec) != AMEDIA_OK) return false;
+    codec_guard.started = true;
+    if (AMediaExtractor_selectTrack(extractor, audio_track) != AMEDIA_OK) return false;
+
+    auto* file = platform::fopen(output, "wb");
+    if (!file) return false;
+    unsigned char placeholder[44]{};
+    if (std::fwrite(placeholder, 1, sizeof placeholder, file) != sizeof placeholder) { std::fclose(file); return false; }
+
+    uint32_t sample_rate = 0, channels = 0;
+    int32_t pcm_encoding = 2; // AMEDIAFORMAT_PCM_16BIT
+    uint64_t data_bytes = 0;
+    bool input_done = false, output_done = false, ok = true;
+    int idle_loops = 0;
+    std::vector<int16_t> pcm;
+    const auto write_pcm = [&](const uint8_t* data, size_t size) {
+        const uint32_t in_ch = channels ? channels : 2;
+        const uint32_t out_ch = 2;
+        if (pcm_encoding == 4) { // 32-bit float
+            const size_t frames = size / (size_t(in_ch) * 4);
+            pcm.resize(frames * out_ch);
+            for (size_t f = 0; f < frames; ++f) for (uint32_t c = 0; c < out_ch; ++c) {
+                const uint32_t sc = c < in_ch ? c : 0;
+                float sample = 0.0f;
+                std::memcpy(&sample, data + (f * in_ch + sc) * 4, sizeof sample);
+                sample = std::clamp(sample, -1.0f, 1.0f);
+                pcm[f * out_ch + c] = static_cast<int16_t>(std::lround(sample * 32767.0f));
+            }
+        } else { // 16-bit PCM
+            const size_t frames = size / (size_t(in_ch) * 2);
+            pcm.resize(frames * out_ch);
+            for (size_t f = 0; f < frames; ++f) for (uint32_t c = 0; c < out_ch; ++c) {
+                const uint32_t sc = c < in_ch ? c : 0;
+                int16_t sample = 0;
+                std::memcpy(&sample, data + (f * in_ch + sc) * 2, sizeof sample);
+                pcm[f * out_ch + c] = sample;
+            }
+        }
+        if (pcm.empty()) return;
+        const size_t bytes = pcm.size() * sizeof(int16_t);
+        if (std::fwrite(pcm.data(), 1, bytes, file) != bytes) { ok = false; return; }
+        data_bytes += bytes;
+        if (data_bytes > UINT32_MAX - 36) ok = false;
+    };
+    AMediaCodecBufferInfo info{};
+    while (!output_done && ok) {
+        if (cancelled && cancelled()) { ok = false; break; }
+        if (!input_done) {
+            const ssize_t input_index = AMediaCodec_dequeueInputBuffer(codec, 10000);
+            if (input_index >= 0) {
+                size_t capacity = 0;
+                uint8_t* buffer = AMediaCodec_getInputBuffer(codec, size_t(input_index), &capacity);
+                if (!buffer) { ok = false; break; }
+                const ssize_t sample_size = AMediaExtractor_readSampleData(extractor, buffer, capacity);
+                if (sample_size < 0) {
+                    if (AMediaCodec_queueInputBuffer(codec, size_t(input_index), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != AMEDIA_OK) { ok = false; break; }
+                    input_done = true;
+                } else {
+                    const int64_t pts = AMediaExtractor_getSampleTime(extractor);
+                    if (AMediaCodec_queueInputBuffer(codec, size_t(input_index), 0, size_t(sample_size), pts >= 0 ? pts : 0, 0) != AMEDIA_OK) { ok = false; break; }
+                    AMediaExtractor_advance(extractor);
+                }
+                idle_loops = 0;
+            }
+        }
+        const ssize_t output_index = AMediaCodec_dequeueOutputBuffer(codec, &info, 10000);
+        if (output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || output_index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+            AMediaFormat* format = AMediaCodec_getOutputFormat(codec);
+            if (format) {
+                int32_t rate = 0, count = 0, encoding = 2;
+                if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate) && rate > 0) sample_rate = uint32_t(rate);
+                if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &count) && count > 0) channels = uint32_t(count);
+                if (AMediaFormat_getInt32(format, "pcm-encoding", &encoding)) pcm_encoding = encoding;
+                AMediaFormat_delete(format);
+            }
+            idle_loops = 0;
+        } else if (output_index >= 0) {
+            size_t capacity = 0;
+            uint8_t* buffer = AMediaCodec_getOutputBuffer(codec, size_t(output_index), &capacity);
+            if (info.size > 0) {
+                if (!buffer || info.offset < 0 || size_t(info.offset) > capacity ||
+                    size_t(info.size) > capacity - size_t(info.offset) || (pcm_encoding != 2 && pcm_encoding != 4)) ok = false;
+                else write_pcm(buffer + info.offset, size_t(info.size));
+            }
+            AMediaCodec_releaseOutputBuffer(codec, size_t(output_index), false);
+            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) output_done = true;
+            idle_loops = 0;
+        } else if (output_index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+            if (++idle_loops > 800) { ok = false; break; } // 约 8 秒没有输出
+        } else ok = false;
+    }
+    if (ok && data_bytes > 0 && sample_rate > 0) {
+        const uint32_t data_size = uint32_t(data_bytes);
+        const uint32_t riff_size = 36 + data_size;
+        const uint32_t fmt_size = 16, byte_rate = sample_rate * 4;
+        const uint16_t format_tag = 1, out_channels = 2, block_align = 4, bits = 16;
+        std::fseek(file, 0, SEEK_SET);
+        std::fwrite("RIFF", 1, 4, file); std::fwrite(&riff_size, 4, 1, file);
+        std::fwrite("WAVEfmt ", 1, 8, file);
+        std::fwrite(&fmt_size, 4, 1, file); std::fwrite(&format_tag, 2, 1, file);
+        std::fwrite(&out_channels, 2, 1, file); std::fwrite(&sample_rate, 4, 1, file);
+        std::fwrite(&byte_rate, 4, 1, file); std::fwrite(&block_align, 2, 1, file);
+        std::fwrite(&bits, 2, 1, file);
+        std::fwrite("data", 1, 4, file); std::fwrite(&data_size, 4, 1, file);
+        std::fflush(file);
+    } else ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    if (!ok) platform::remove(output);
+    return ok;
+}
+#endif
 bool prepare_file(const std::string& path, std::string& playable, std::string& err, const std::string& conversion_path, const std::function<bool()>& cancelled) {
     err.clear();
     if (cancelled && cancelled()) { err = "已取消"; return false; }
@@ -135,6 +292,24 @@ bool prepare_file(const std::string& path, std::string& playable, std::string& e
             err = "解码输出不能覆盖原始音乐文件"; return false;
         }
     }
+#ifdef __ANDROID__
+    static std::timed_mutex conversion;
+    std::unique_lock<std::timed_mutex> slot(conversion, std::defer_lock);
+    while (!slot.try_lock_for(std::chrono::milliseconds(20))) {
+        if (cancelled && cancelled()) { err = "解码已取消"; return false; }
+    }
+    if (cancelled && cancelled()) { err = "解码已取消"; return false; }
+    if (!android_decode_to_wav(path, partial, cancelled)) {
+        platform::remove(partial);
+        err = (cancelled && cancelled()) ? "解码已取消" : "系统解码器无法解码此音频";
+        return false;
+    }
+    if (!platform::replace_file(partial, playable)) {
+        platform::remove(partial); err = "无法保存解码音频，请检查缓存目录权限";
+        return false;
+    }
+    return true;
+#else
     const auto helper = ffmpeg_path(err);
     if (helper.empty()) return false;
     static std::timed_mutex conversion;
@@ -156,6 +331,7 @@ bool prepare_file(const std::string& path, std::string& playable, std::string& e
         return false;
     }
     return true;
+#endif
 }
 // FFmpeg 只连接随机路径的 loopback HTTP。TLS、账号头和远端 Range 校验仍归播放器，
 // 每个连接最多缓存 512 KiB，不猜测时间/码率对应的字节位置，由容器索引准确定位。
@@ -420,6 +596,9 @@ struct Stream::Impl {
         if (input.joinable()) input.join();
         if (output.joinable()) output.join();
         if (monitor.joinable()) monitor.join();
+#ifdef __ANDROID__
+        if (spool >= 0) ::close(spool);
+#endif
         if (source_ready) ma_data_source_uninit(&source.base);
     }
     static Impl& get(ma_data_source* data) { return *reinterpret_cast<Source*>(data)->owner; }
@@ -462,12 +641,159 @@ struct Stream::Impl {
     }
     static ma_result cursor(ma_data_source* data, ma_uint64* frame) { *frame = get(data).consumed.load(); return MA_SUCCESS; }
     static ma_result length(ma_data_source*, ma_uint64*) { return MA_NOT_IMPLEMENTED; }
+    void write_frames(const char* bytes, size_t frames) {
+        size_t done = 0;
+        while (done < frames && !stopped()) {
+            const auto begin = written.load(std::memory_order_relaxed);
+            const auto free = capacity - (begin - consumed.load(std::memory_order_acquire));
+            const auto n = std::min<uint64_t>(frames - done, std::min<uint64_t>(free, capacity - begin % capacity));
+            if (!n) {
+                producer_waiting.store(true, std::memory_order_seq_cst);
+                if (!stopped() && written.load() - consumed.load(std::memory_order_seq_cst) >= capacity) space_ready.wait();
+                producer_waiting.store(false, std::memory_order_seq_cst);
+                continue;
+            }
+            std::memcpy(pcm.data() + begin % capacity * 2, bytes + done * 4, size_t(n) * 4);
+            written.store(begin + n, std::memory_order_release); done += size_t(n);
+            cv.notify_all(); progress_ready.notify();
+        }
+    }
+#ifdef __ANDROID__
+    // A private, unlinked spool lets the decoder rewind headers without keeping the song in RAM.
+    // Only decoder/network workers wait for bytes. The device reads the same 3 s PCM ring as on desktop.
+    int spool = -1;
+    std::atomic<int64_t> available_bytes{0};
+    std::atomic<int64_t> offset{0};
+    static ma_result read_bytes(ma_decoder* decoder, void* buffer, size_t requested, size_t* count) {
+        auto& self = *static_cast<Impl*>(decoder->pUserData);
+        *count = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (*count < requested && !self.stopped() && !self.broken.load()) {
+            const bool done = self.input_complete.load();
+            const auto available = self.available_bytes.load() - self.offset;
+            if (available <= 0) {
+                if (done) break;
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    self.fail("等待音频数据超时");
+                    return MA_IO_ERROR;
+                }
+                std::unique_lock<std::mutex> lock(self.mutex);
+                self.cv.wait_for(lock, std::chrono::milliseconds(40));
+                continue;
+            }
+            auto n = ::pread(self.spool, static_cast<char*>(buffer) + *count,
+                             std::min(requested - *count, size_t(available)), off_t(self.offset));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return MA_IO_ERROR;
+            self.offset += n;
+            self.cv.notify_all();
+            *count += size_t(n);
+        }
+        return *count ? MA_SUCCESS : MA_AT_END;
+    }
+    static ma_result seek_bytes(ma_decoder* decoder, ma_int64 delta, ma_seek_origin origin) {
+        auto& self = *static_cast<Impl*>(decoder->pUserData);
+        if (origin != ma_seek_origin_start && origin != ma_seek_origin_current) return MA_BAD_SEEK;
+        const auto base = origin == ma_seek_origin_current ? self.offset.load() : 0;
+        if (delta < -base || delta > INT32_MAX - base) return MA_BAD_SEEK;
+        self.offset = base + delta;
+        self.cv.notify_all();
+        return MA_SUCCESS;
+    }
+    void decode_network() {
+        ma_decoder decoder{};
+        auto config = ma_decoder_config_init(ma_format_s16, 2, ma_uint32(rate));
+        unsigned char header[12]{};
+        size_t size = 0;
+        decoder.pUserData = this;
+        if (read_bytes(&decoder, header, sizeof header, &size) != MA_SUCCESS || size < 12) {
+            fail("音频头不完整");
+            return;
+        }
+        offset = 0;
+        if (!std::memcmp(header, "fLaC", 4)) config.encodingFormat = ma_encoding_format_flac;
+        else if (!std::memcmp(header, "RIFF", 4)) config.encodingFormat = ma_encoding_format_wav;
+        else if (!std::memcmp(header, "ID3", 3) || (header[0] == 0xff && (header[1] & 0xe6) == 0xe2))
+            config.encodingFormat = ma_encoding_format_mp3;
+        else { fail("此格式需要系统解码"); return; }
+        if (ma_decoder_init(read_bytes, seek_bytes, this, &config, &decoder) != MA_SUCCESS) {
+            fail("无法初始化流式解码");
+            return;
+        }
+        struct Cleanup { ma_decoder* value; ~Cleanup() { ma_decoder_uninit(value); } } cleanup{&decoder};
+        if (spec.start_ms > 0 && ma_decoder_seek_to_pcm_frame(&decoder, ma_uint64(spec.start_ms) * rate / 1000) != MA_SUCCESS) {
+            fail("无法定位流式音频");
+            return;
+        }
+        std::array<int16_t, 4096> frames{};
+        while (!stopped() && !broken.load()) {
+            ma_uint64 n = 0;
+            const auto result = ma_decoder_read_pcm_frames(&decoder, frames.data(), frames.size() / 2, &n);
+            if (n) write_frames(reinterpret_cast<const char*>(frames.data()), size_t(n));
+            if (result != MA_SUCCESS && result != MA_AT_END) { fail("流式解码中断"); break; }
+            if (!n || result == MA_AT_END) break;
+        }
+        const auto end = spec.start_ms + static_cast<long long>(written.load() * 1000 / rate);
+        if (!stopped() && (!written.load() || (spec.duration_ms > 0 && end + 5000 < spec.duration_ms)))
+            fail("流式音频提前结束");
+    }
+    bool start_android(std::string& error) {
+        if (!spec.local_path.empty()) { error = "本地文件使用系统解码"; return false; }
+        const auto directory = platform::temp_dir();
+        if (directory.empty()) { error = "无可用的缓存目录"; return false; }
+        auto path = directory + "audio-XXXXXX";
+        spool = ::mkstemp(path.data());
+        if (spool < 0) { error = "无法创建流式缓存"; return false; }
+        ::unlink(path.c_str());
+        input = std::thread([this] {
+            net::CancelScope cancel([this] { return stopped() || input_abort.load(); });
+            std::string message;
+            bool ok = false;
+            try {
+                ok = net::download(spec.url, {}, spec.headers, {}, stop, message, 15000,
+                    [this](const char* bytes, size_t size) {
+                        while (size && !stopped() && !input_abort.load()) {
+                            const auto begin = available_bytes.load();
+                            // Bound read-ahead while paused or preloading. A seek may advance offset.
+                            if (begin - offset.load() >= 2 * 1024 * 1024) {
+                                std::unique_lock<std::mutex> lock(mutex);
+                                cv.wait_for(lock, std::chrono::milliseconds(100));
+                                continue;
+                            }
+                            if (size > size_t(INT32_MAX - begin)) return false;
+                            const auto n = ::pwrite(spool, bytes, size, off_t(begin));
+                            if (n < 0 && errno == EINTR) continue;
+                            if (n <= 0) return false;
+                            available_bytes.store(begin + n);
+                            bytes += n;
+                            size -= size_t(n);
+                            cv.notify_all();
+                        }
+                        return !size;
+                    });
+            } catch (...) { message = "音频传输失败"; }
+            if (!ok && !stopped() && !input_abort.load()) fail(message);
+            input_complete.store(true);
+            cv.notify_all();
+        });
+        output = std::thread([this] {
+            try { decode_network(); } catch (...) { fail("流式音频解码异常"); }
+            input_abort.store(true);
+            decoded.store(true);
+            cv.notify_all();
+        });
+        return true;
+    }
+#endif
     bool start(std::string& error, const std::function<bool()>& startup_cancelled) {
-        const auto helper = ffmpeg_path(error); if (helper.empty()) return false;
         static const ma_data_source_vtable vtable{read, seek, format, cursor, length, nullptr, 0};
         auto config = ma_data_source_config_init(); config.vtable = &vtable; source.owner = this;
         if (ma_data_source_init(&config, &source.base) != MA_SUCCESS) { error = "无法初始化流式音频源"; return false; }
         source_ready = true;
+#ifdef __ANDROID__
+        if (!start_android(error)) return false;
+#else
+        const auto helper = ffmpeg_path(error); if (helper.empty()) return false;
         if (spec.local_path.empty() && spec.range_allowed) {
             auto server = std::make_unique<RangeBridge>();
             if (server->start(spec, [this] { return stopped(); })) bridge = std::move(server);
@@ -520,21 +846,7 @@ struct Stream::Impl {
                 const auto got = process.read(bytes.data() + tail, bytes.size() - tail);
                 if (!got) break;
                 const auto frames = (got + tail) / 4;
-                size_t done = 0;
-                while (done < frames && !stopped()) {
-                    const auto begin = written.load(std::memory_order_relaxed);
-                    const auto free = capacity - (begin - consumed.load(std::memory_order_acquire));
-                    const auto n = std::min<uint64_t>(frames - done, std::min<uint64_t>(free, capacity - begin % capacity));
-                    if (!n) {
-                        producer_waiting.store(true, std::memory_order_seq_cst);
-                        if (!stopped() && written.load() - consumed.load(std::memory_order_seq_cst) >= capacity) space_ready.wait();
-                        producer_waiting.store(false, std::memory_order_seq_cst);
-                        continue;
-                    }
-                    std::memcpy(pcm.data() + begin % capacity * 2, bytes.data() + done * 4, size_t(n) * 4);
-                    written.store(begin + n, std::memory_order_release); done += size_t(n);
-                    cv.notify_all(); progress_ready.notify();
-                }
+                write_frames(bytes.data(), frames);
                 tail = (got + tail) % 4;
                 if (tail) std::memmove(bytes.data(), bytes.data() + frames * 4, tail);
             }
@@ -551,6 +863,7 @@ struct Stream::Impl {
             input_abort.store(true);
             decoded.store(true, std::memory_order_release); cv.notify_all(); progress_ready.notify();
         });
+#endif
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
         std::unique_lock<std::mutex> lock(mutex);
         while (written.load() < prebuffer && !decoded.load() && !broken.load() && !stopped()) {

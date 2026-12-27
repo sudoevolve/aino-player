@@ -15,6 +15,9 @@
 #include "radio.hpp"
 #include "sources.hpp"
 #include "lx_subscription.hpp"
+#if defined(AINO_BUNDLED_LX) && !defined(AINO_PLAYER_INTERFACE)
+#include "bundled_lx.hpp"
+#endif
 #include "webdav.hpp"
 #include "tag.hpp"
 #include "../assets/aino_icon.hpp"
@@ -198,6 +201,8 @@ inline UpdateView parse_release(const net::Response& response, const std::string
 inline const char* asset_suffix() {
 #ifdef _WIN32
     return "windows-x64.exe";
+#elif defined(__ANDROID__)
+    return "";
 #elif defined(__x86_64__)
     return platform::package_suffix();
 #else
@@ -334,6 +339,11 @@ struct UiState {
     std::string ne_uid;
     // 歌单页当前看的是哪个账号（0=网易云 1=QQ）
     int pl_site = 2;
+    // Android account input is transient. Only validated account data goes into Settings.
+    int account_site = -1;
+    unsigned account_request = 0;
+    bool account_pending = false;
+    std::string account_input, account_error;
     int sources_tab = 0;   // 音源页：0 = 第三方音源，1 = 自带接口
     bool sources_show_failed = false;  // 是否展开"没能加载"的脚本
     bool source_sub_open = false;      // 链接导入与订阅管理弹窗
@@ -356,7 +366,8 @@ struct UiState {
     bool update_settings = false;
     ClearAction clear_action = ClearAction::None;
     // 发现页平台（0=网易云，1=QQ）
-    int disc_site = 0;   // kDiscoveryPlatforms 的界面索引
+    int disc_site = 0;   // UI 用索引，配置和 WebDAV 保存稳定的平台编号。
+    std::string qishui_topic = "华语流行";
     bool recommendation_loading = false;
     bool radio_active = false, radio_loading = false;
     std::string radio_method;
@@ -413,6 +424,7 @@ struct DiscSnap {
     int site = 0;
     int version = -1;
     std::vector<disc::Card> cards;
+    std::vector<music::Track> songs;
     disc::Heats heats;
     std::string err;
 };
@@ -511,7 +523,7 @@ void cancel_login(int site);
 void seek_playback(int milliseconds);
 void choose_source(int index, int variant, bool replay);
 void library_remove(size_t index);
-void library_choose_folder();
+void library_choose_folder(bool import_now = false);
 void open_local_files(std::vector<std::string> paths);
 void choose_local_audio();
 void configure_default_player();
@@ -590,6 +602,7 @@ void queue_clear();
 void queue_remove(int idx);
 void disc_refresh(int site);
 void disc_more();
+void play_discovery_song(int index);
 void search_playlists(bool append = false);
 void open_playlist_card(const disc::Card& card);
 void disc_open(int idx);
@@ -607,6 +620,10 @@ void library_fetch(library::Playlist playlist);
 void bilibili_open_parts(const music::Track& track);
 void open_track_artist(const music::Track& track, int artist_index = 0);
 void begin_login(int site);
+#ifdef __ANDROID__
+void validate_mobile_account();
+void close_mobile_account();
+#endif
 void clear_data(ClearAction action);
 void check_updates(bool notify = true);
 void open_update(bool download);
@@ -621,7 +638,7 @@ namespace player {
 enum class LxTask { None, Import, Fetch, Reload, Subscribe };
 struct LxSourceView {
     struct Platform { std::string name, status, detail; int state = 0; }; // 0 未测，1 检测，2 可用，3 失败，4 不支持，5 未完成，6 冷却。
-    std::array<Platform, 5> platforms;
+    std::vector<Platform> platforms;
     std::string name, version, error, file;   // file 是磁盘上的完整路径，删除时用它
     std::string subscription_id, subscription_url, subscription_status;
     bool ok = false;
@@ -751,6 +768,11 @@ void load(UiState& state) {
         if (!v.empty()) state.close_behavior = v == "1" ? 1 : 0;
         v = read_line_value(line, "close_behavior");
         if (!v.empty()) state.close_behavior = config_integer(v, state.close_behavior, 0, 2);
+        v = read_line_value(line, "discovery_source");
+        if (!v.empty()) {
+            const int site = music::discovery_site(config_integer(v, -1, -1, music::kSourceCount));
+            if (site >= 0) state.disc_site = site;
+        }
         v = read_line_value(line, "sources");
         if (!v.empty()) {
             const uint32_t m = uint32_t(std::strtoul(v.c_str(), nullptr, 10));
@@ -836,58 +858,92 @@ void load(UiState& state) {
     if (!has_version) state.config_dirty = true;
 }
 
-bool save(UiState& state) {
-    state.volume = config_volume(state.volume);
+// UI 线程只提取需要保存的字段，后台不读取正在变化的 UiState。
+static std::string serialize(const UiState& state) {
+    std::string data;
+    data.reserve(4096);
+    const auto append = [&](const char* format, auto... args) {
+        char local[512];
+        const int n = std::snprintf(local, sizeof local, format, args...);
+        if (n < 0) throw std::runtime_error("配置格式化失败");
+        if (size_t(n) < sizeof local) data.append(local, size_t(n));
+        else {
+            const auto offset = data.size();
+            data.resize(offset + size_t(n) + 1);
+            std::snprintf(data.data() + offset, size_t(n) + 1, format, args...);
+            data.pop_back();
+        }
+    };
+    data.append("# aino player 配置（Cookie 明文放在本机，介意就别填）\n");
+    data.append("config_version=2\n");
+    append("watch_folders=%d\n", state.watch_folders);
+    append("volume=%d\n", int(state.volume));
+    append("shortcuts_enabled=%d\n", state.shortcuts.enabled);
+    for (int i = 0; i < 4; ++i) append("shortcut_key_%d=%d\nshortcut_mod_%d=%d\n", i, state.shortcuts.keys[size_t(i)], i, state.shortcuts.modifiers[size_t(i)]);
+    append("fg_shortcuts_enabled=%d\n", state.fg_shortcuts.enabled);
+    for (int i = 0; i < 8; ++i) append("fg_shortcut_key_%d=%d\nfg_shortcut_mod_%d=%d\n", i, state.fg_shortcuts.keys[size_t(i)], i, state.fg_shortcuts.modifiers[size_t(i)]);
+    append("normalize_volume=%d\ngapless=%d\n", state.normalize_volume, state.gapless);
+    append("eq_enabled=%d\neq_preamp=%d\n", state.equalizer.enabled, state.equalizer.preamp_db);
+    for (size_t i = 0; i < state.equalizer.gains_db.size(); ++i) append("eq_band_%zu=%d\n", i, state.equalizer.gains_db[i]);
+    append("sources=%u\n", state.src_mask);
+    append("discovery_source=%d\n", int(music::discovery_source(state.disc_site)));
+    append("netease_cookie=%s\n", state.settings.netease_cookie.c_str());
+    append("qq_cookie=%s\n", state.settings.qq_cookie.c_str());
+    append("download_dir=%s\n", state.download_dir.c_str());
+    append("qq_uin=%s\n", state.qq_uin.c_str());
+    append("netease_uid=%s\n", state.ne_uid.c_str());
+    append("close_to_tray=%d\ntray_enabled=%d\noutput_device=%s\n", state.close_behavior == 1, state.tray_enabled, state.output_device.c_str());
+    append("close_behavior=%d\n", state.close_behavior);
+    append("dark=%d\n", state.dark ? 1 : 0);
+    append("ui_font_percent=%d\n", state.ui_font_percent);
+    append("prefer_downloaded=%d\nsmooth_playback=%d\nsleep_fade=%d\npause_on_disconnect=%d\npause_on_suspend=%d\nresume_after_suspend=%d\nauto_backup=%d\ndownload_playlist_key=%s\n",
+        state.prefer_downloaded, state.smooth_playback, state.sleep_fade, state.pause_on_disconnect,
+        state.pause_on_suspend, state.resume_after_suspend, state.auto_backup, state.download_playlist_key.c_str());
+    const auto& overlay = state.lyric_overlay;
+    append("overlay_enabled=%d\noverlay_double_line=%d\noverlay_locked=%d\noverlay_translation=%d\n",
+        overlay.enabled, overlay.double_line, overlay.locked, overlay.translation);
+    append("overlay_opacity=%d\noverlay_background=%d\noverlay_font=%d\noverlay_width=%d\n",
+        overlay.opacity, overlay.background, overlay.font_size, overlay.width);
+    append("overlay_placement=%d\noverlay_offset=%d\noverlay_x=%d\noverlay_y=%d\n",
+        overlay.placement, overlay.panel_offset, overlay.x, overlay.y);
+    append("overlay_topmost=%d\noverlay_karaoke=%d\noverlay_sung_color=%06x\noverlay_unsung_color=%06x\noverlay_background_color=%06x\n",
+        overlay.topmost, overlay.karaoke, unsigned(overlay.sung_color), unsigned(overlay.unsung_color), unsigned(overlay.background_color));
+    append("quality=%d\n", state.settings.quality);
+    append("lane_pref=%d\n", state.settings.lane_pref);
+    append("source_smart_switch=%d\n", state.settings.source_smart_switch);
+    append("lane_enable=%u\n", unsigned(state.settings.lane_enable[0] ? 1 : 0) |
+                                        unsigned(state.settings.lane_enable[1] ? 2 : 0));
+    append("embed_cover=%d\n", state.settings.embed_cover ? 1 : 0);
+    append("embed_lyrics=%d\n", state.settings.embed_lyrics ? 1 : 0);
+    append("play_mode=%d\n", int(state.play_mode));
+    append("loop_list=%d\n", state.play_mode == PlayMode::Sequential ? 0 : 1);
+    return data;
+}
+
+static std::atomic<unsigned long long> save_version{0};
+static bool write_config(const std::string& data, unsigned long long version) {
+    static std::mutex writer;
+    std::lock_guard<std::mutex> lock(writer);
+    // 更新的保存请求（包括退出和清除账号）已经接管，不能用旧任务覆盖它。
+    if (version != save_version.load()) return true;
     const std::string path = config_path();
     if (path.empty()) return false;
     const auto temporary = path + ".tmp";
     std::FILE* f = platform::fopen(temporary, "wb");
     if (!f) return false;
-    std::fprintf(f, "# aino player 配置（Cookie 明文放在本机，介意就别填）\n");
-    std::fprintf(f, "config_version=2\n");
-    std::fprintf(f, "watch_folders=%d\n", state.watch_folders);
-    std::fprintf(f, "volume=%d\n", int(state.volume));
-    std::fprintf(f, "shortcuts_enabled=%d\n", state.shortcuts.enabled);
-    for (int i = 0; i < 4; ++i) std::fprintf(f, "shortcut_key_%d=%d\nshortcut_mod_%d=%d\n", i, state.shortcuts.keys[size_t(i)], i, state.shortcuts.modifiers[size_t(i)]);
-    std::fprintf(f, "fg_shortcuts_enabled=%d\n", state.fg_shortcuts.enabled);
-    for (int i = 0; i < 8; ++i) std::fprintf(f, "fg_shortcut_key_%d=%d\nfg_shortcut_mod_%d=%d\n", i, state.fg_shortcuts.keys[size_t(i)], i, state.fg_shortcuts.modifiers[size_t(i)]);
-    std::fprintf(f, "normalize_volume=%d\ngapless=%d\n", state.normalize_volume, state.gapless);
-    std::fprintf(f, "eq_enabled=%d\neq_preamp=%d\n", state.equalizer.enabled, state.equalizer.preamp_db);
-    for (size_t i = 0; i < state.equalizer.gains_db.size(); ++i) std::fprintf(f, "eq_band_%zu=%d\n", i, state.equalizer.gains_db[i]);
-    std::fprintf(f, "sources=%u\n", state.src_mask);
-    std::fprintf(f, "netease_cookie=%s\n", state.settings.netease_cookie.c_str());
-    std::fprintf(f, "qq_cookie=%s\n", state.settings.qq_cookie.c_str());
-    std::fprintf(f, "download_dir=%s\n", state.download_dir.c_str());
-    std::fprintf(f, "qq_uin=%s\n", state.qq_uin.c_str());
-    std::fprintf(f, "netease_uid=%s\n", state.ne_uid.c_str());
-    std::fprintf(f, "close_to_tray=%d\ntray_enabled=%d\noutput_device=%s\n", state.close_behavior == 1, state.tray_enabled, state.output_device.c_str());
-    std::fprintf(f, "close_behavior=%d\n", state.close_behavior);
-    std::fprintf(f, "dark=%d\n", state.dark ? 1 : 0);
-    std::fprintf(f, "ui_font_percent=%d\n", state.ui_font_percent);
-    std::fprintf(f, "prefer_downloaded=%d\nsmooth_playback=%d\nsleep_fade=%d\npause_on_disconnect=%d\npause_on_suspend=%d\nresume_after_suspend=%d\nauto_backup=%d\ndownload_playlist_key=%s\n",
-        state.prefer_downloaded, state.smooth_playback, state.sleep_fade, state.pause_on_disconnect,
-        state.pause_on_suspend, state.resume_after_suspend, state.auto_backup, state.download_playlist_key.c_str());
-    const auto& overlay = state.lyric_overlay;
-    std::fprintf(f, "overlay_enabled=%d\noverlay_double_line=%d\noverlay_locked=%d\noverlay_translation=%d\n",
-        overlay.enabled, overlay.double_line, overlay.locked, overlay.translation);
-    std::fprintf(f, "overlay_opacity=%d\noverlay_background=%d\noverlay_font=%d\noverlay_width=%d\n",
-        overlay.opacity, overlay.background, overlay.font_size, overlay.width);
-    std::fprintf(f, "overlay_placement=%d\noverlay_offset=%d\noverlay_x=%d\noverlay_y=%d\n",
-        overlay.placement, overlay.panel_offset, overlay.x, overlay.y);
-    std::fprintf(f, "overlay_topmost=%d\noverlay_karaoke=%d\noverlay_sung_color=%06x\noverlay_unsung_color=%06x\noverlay_background_color=%06x\n",
-        overlay.topmost, overlay.karaoke, unsigned(overlay.sung_color), unsigned(overlay.unsung_color), unsigned(overlay.background_color));
-    std::fprintf(f, "quality=%d\n", state.settings.quality);
-    std::fprintf(f, "lane_pref=%d\n", state.settings.lane_pref);
-    std::fprintf(f, "source_smart_switch=%d\n", state.settings.source_smart_switch);
-    std::fprintf(f, "lane_enable=%u\n", unsigned(state.settings.lane_enable[0] ? 1 : 0) |
-                                        unsigned(state.settings.lane_enable[1] ? 2 : 0));
-    std::fprintf(f, "embed_cover=%d\n", state.settings.embed_cover ? 1 : 0);
-    std::fprintf(f, "embed_lyrics=%d\n", state.settings.embed_lyrics ? 1 : 0);
-    std::fprintf(f, "play_mode=%d\n", int(state.play_mode));
-    std::fprintf(f, "loop_list=%d\n", state.play_mode == PlayMode::Sequential ? 0 : 1);
-    const bool written = !std::ferror(f) && platform::flush_file(f);
+    const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size() &&
+                         !std::ferror(f) && platform::flush_file(f);
     const bool closed = std::fclose(f) == 0;
     if (!written || !closed || !platform::replace_file(temporary, path)) { platform::remove(temporary); return false; }
+    return true;
+}
+
+bool save(UiState& state) {
+    state.volume = config_volume(state.volume);
+    if (!write_config(serialize(state), ++save_version)) {
+        state.config_dirty = true;
+        return false;
+    }
     state.config_dirty = false;
     return true;
 }
@@ -950,7 +1006,6 @@ struct SearchState {
 static SearchState g_search; // 请求队列由 g_mu 保护；导航与分页输入仅 UI 线程修改。
 // 基础刷新节奏由 tick 设置；歌词滚动另按需请求动画帧。
 static std::atomic<int> g_fps_hint{0};
-static std::atomic<int> g_frame_ms_x10{100};
 static std::atomic<unsigned long long> g_sleep_deadline{0};
 // 与队列共用 g_mu；显式指定的下一首优先于随机和单曲循环。
 static std::deque<std::string> g_play_next;
@@ -1124,6 +1179,7 @@ static std::string portable_preferences(bool include_cookies = false) {
     const auto& overlay = g_ui.lyric_overlay;
     for (const auto& number : {std::make_pair("close_behavior", g_ui.close_behavior), {"ui_font_percent", g_ui.ui_font_percent},
         {"src_mask", int(g_ui.src_mask)}, {"lane_pref", g_ui.settings.lane_pref},
+        {"discovery_source", int(music::discovery_source(g_ui.disc_site))},
         {"overlay_font", overlay.font_size}, {"overlay_width", overlay.width},
         {"overlay_opacity", overlay.opacity}, {"overlay_background", overlay.background},
         {"overlay_placement", overlay.placement}, {"overlay_offset", overlay.panel_offset},
@@ -1399,6 +1455,18 @@ void toggle_pause();
 void play_step(int delta, bool automatic);
 void set_volume(float v);
 static bool save_config() { return config::save(g_ui); }
+static void schedule_config_save() {
+    g_ui.volume = config::config_volume(g_ui.volume);
+    auto data = config::serialize(g_ui);
+    const auto version = ++config::save_version;
+    g_ui.config_dirty = false;
+    const auto retry = [version] {
+        if (version == config::save_version.load()) g_ui.config_dirty = true;
+    };
+    run_task([version, data = std::move(data), retry] {
+        if (!config::write_config(data, version)) post_ui(retry);
+    }, retry);
+}
 
 // 搜索结果合并：首次搜索按相关度整体排序；“加载更多”必须保留已有列表的
 // 顺序，只对本页新结果排序后追加，否则旧条目会被新分数重新插到中间，
@@ -2536,8 +2604,10 @@ void qq_refresh() {
         if (g_qq.cookie != cookie || g_qq.uin != uin) return;
         g_qq.loading = false;
         if (!p.ok()) {
+            if (p.needs_login) g_qq.logged = false;
             g_qq.err = p.error;
         } else {
+            g_qq.logged = true;
             g_qq.nickname = p.nickname;
             g_qq.playlists = std::move(p.playlists);
             ++g_qq.playlists_revision;
@@ -2642,14 +2712,21 @@ void ne_refresh() {
     }
     if (g_win) g_win->wake();
     run_task([cookie, uid] {
+#ifdef __ANDROID__
+        // A saved UID may still return public playlists if the account request failed.
+        ne::Profile p = ne::fetch_profile(cookie, {});
+#else
         ne::Profile p = ne::fetch_profile(cookie, uid);
+#endif
         if (g_shutdown.load()) return;
         std::lock_guard<std::mutex> lk(g_ne.m);
         if (g_ne.cookie != cookie || g_ne.uid != uid) return;
         g_ne.loading = false;
         if (!p.ok()) {
+            if (p.needs_login) g_ne.logged = false;
             g_ne.err = p.error;
         } else {
+            g_ne.logged = true;
             g_ne.nickname = p.nickname;
             g_ne.uid = p.uid;
             g_ne.playlists = std::move(p.playlists);
@@ -2777,13 +2854,14 @@ void queue_play_next(const music::Track& track) {
 // =============================================================================
 //  发现页（热搜 + 热门歌单）
 // =============================================================================
-// 发现页使用网易云 / QQ 的热搜与热门歌单。
+// 发现页与歌单搜索各有独立请求。汽水从 LX 搜索扩展加载主题歌曲。
 struct DiscState {
     std::mutex m;
     bool loading = false, more = true;
     int site = 0, request = 0, version = 0, page = 0;
     std::string query, err;
     std::vector<disc::Card> cards;
+    std::vector<music::Track> songs;
     disc::Heats heats;
 };
 static DiscState g_disc, g_playlist_search;
@@ -2794,7 +2872,7 @@ struct RadioSession {
     bool loading = false, waiting = false, error_shown = false;
     unsigned empty_batches = 0;
     unsigned long long retry_at = 0;
-    std::deque<music::Track> seeds;
+    std::deque<music::Track> seeds, recordings;
     std::unordered_set<std::string> seen;
     std::deque<std::string> seen_order;
     std::deque<std::vector<std::string>> artist_order;
@@ -2805,13 +2883,15 @@ static std::atomic<unsigned> g_radio_generation{0};
 static void refill_radio();
 
 static void request_cards(DiscState& state, int site, std::string query, bool append, bool with_heats) {
-    if (site < 0 || site >= music::kDiscoveryCount) return;
+    if (site < 0 || site >= (with_heats ? music::kDiscoveryCount : int(music::kPlaylistPlatforms.size()))) return;
+    const auto platform = with_heats ? music::discovery_source(site) : music::kPlaylistPlatforms[site];
+    if (platform == music::Source::Qishui) query = g_ui.qishui_topic;
     int request, page;
     {
         std::lock_guard<std::mutex> lock(state.m);
         const bool same = state.site == site && state.query == query;
         if (same && (state.loading || (append && !state.more))) return;
-        if (!same) { state.cards.clear(); state.heats = {}; }
+        if (!same) { state.cards.clear(); state.songs.clear(); state.heats = {}; state.more = false; state.page = 0; }
         page = append && same ? state.page : 0;
         state.loading = true; state.site = site; state.query = query; state.err.clear();
         request = ++state.request; ++state.version;
@@ -2822,13 +2902,38 @@ static void request_cards(DiscState& state, int site, std::string query, bool ap
     }
     auto* owner = &state;
     const auto settings = g_ui.settings;
-    run_task([owner, site, query, append, with_heats, request, page, settings] {
+    run_task([owner, platform, query, append, with_heats, request, page, settings] {
         prov::Host::instance().set_credentials(settings.netease_cookie, settings.qq_cookie);
         net::CancelScope cancellation([owner, request] {
             if (g_shutdown.load()) return true;
             std::lock_guard<std::mutex> lock(owner->m); return owner->request != request;
         });
-        const auto platform = music::kDiscoveryPlatforms[site];
+        if (platform == music::Source::Qishui) {
+            constexpr int page_size = 20;
+            std::string error;
+            auto songs = music::search_platform(platform, query, page_size, 9000, error, settings, page);
+            if (g_shutdown.load()) return;
+            {
+                std::lock_guard<std::mutex> lock(owner->m);
+                if (owner->request != request) return;
+                if (error.empty()) {
+                    if (!append) owner->songs.clear();
+                    const auto before = owner->songs.size();
+                    for (auto& song : songs) {
+                        if (std::none_of(owner->songs.begin(), owner->songs.end(), [&](const auto& t) {
+                            return music::same_variant(t.current(), song);
+                        })) owner->songs.push_back(radio::track_from_variant(std::move(song)));
+                    }
+                    owner->more = songs.size() >= page_size && owner->songs.size() > before;
+                    owner->page = page + 1;
+                }
+                owner->err = std::move(error);
+                owner->loading = false;
+                ++owner->version;
+            }
+            if (g_win) g_win->wake();
+            return;
+        }
         if (with_heats && !append) {
             auto h = disc::heats(platform);
             { std::lock_guard<std::mutex> lock(owner->m);
@@ -2875,7 +2980,7 @@ static void disc_snapshot() {
         if (snap.version == state.version) return;
         snap.version = state.version; snap.site = state.site; snap.query = state.query;
         snap.loading = state.loading; snap.more = state.more;
-        snap.cards = state.cards; snap.heats = state.heats; snap.err = state.err;
+        snap.cards = state.cards; snap.songs = state.songs; snap.heats = state.heats; snap.err = state.err;
     };
     copy(g_disc, g_disc_snap); copy(g_playlist_search, g_playlist_search_snap);
 }
@@ -2952,7 +3057,7 @@ void set_source_smart_switch(bool enabled) {
     request_frame();
 }
 std::string source_routing_status() {
-    if (g_ui.settings.source_smart_switch) return "仅在歌曲原平台内选源；优先可用且快的源，双样本失败暂时冷却，单曲失败不判定整个平台失效";
+    if (g_ui.settings.source_smart_switch) return "同平台优先选已验证、符合音质的音源，结合实际启动速度与近期稳定性排序";
     const auto fixed = lx::Engine::instance().fixed_source();
     if (fixed.file.empty()) return "拖动左侧手柄调整顺序；固定使用首个已加载音源，不自动换源";
     return "固定使用：" + fixed.name + "；拖动左侧手柄调整优先顺序，播放失败不换源";
@@ -3056,7 +3161,14 @@ static void lx_source_task(LxTask kind, std::function<void()> action) {
         struct Done {
             ~Done() { g_lx_task.store(LxTask::None); if (g_win) g_win->wake(); }
         } done;
-        try { action(); lx_check_sources(); }
+        try {
+            action();
+            lx_check_sources();
+            post_ui([] {
+                if (music::discovery_source(g_ui.disc_site) == music::Source::Qishui &&
+                    !g_disc_snap.err.empty()) disc_refresh(g_ui.disc_site);
+            });
+        }
         catch (const std::exception& error) { const auto message = std::string("音源操作失败：") + error.what(); post_ui([message] { toast(message, 6000); }); }
         catch (...) { post_ui([] { toast("音源操作失败，请重试", 6000); }); }
         if (!g_shutdown.load()) platform::release_unused_memory();
@@ -3071,7 +3183,7 @@ music::Source source_order_platform() {
         const auto source = music::Source(g_snapshot.now_source);
         if (music::lx_platform_key(source)) return source;
     }
-    const auto source = music::kDiscoveryPlatforms[size_t(std::clamp(g_ui.disc_site, 0, int(music::kDiscoveryPlatforms.size()) - 1))];
+    const auto source = music::discovery_source(g_ui.disc_site);
     return music::lx_platform_key(source) ? source : music::Source::Netease;
 }
 
@@ -3092,17 +3204,18 @@ const std::vector<LxSourceView>& lx_source_status() {
     cached_smart = g_ui.settings.source_smart_switch;
     cached_platform = int(platform); cached_quality = g_ui.settings.quality; cached_until = now + 60000;
     const auto order = lx::Engine::instance().selection_order(music::lx_platform_key(platform), g_ui.settings.quality);
-    if (std::any_of(order.begin(), order.end(), [](const auto& item) { return item.availability == 2 || item.availability == 4; })) cached_until = now + 1000;
+    if (std::any_of(order.begin(), order.end(), [](const auto& item) { return item.availability == 2 || item.availability == 4 || item.reliability_cost > 0; })) cached_until = now + 1000;
     std::vector<LxSourceView> out;
     const auto errors = lx::Engine::instance().runtime_errors();
     const auto checks = lx::Engine::instance().health();
     const auto timings = lx::Engine::instance().timings();
     const auto subs_by_file = lx::sub::Store::instance().by_file_key();
-    const std::array<music::Source, 5> platforms{music::Source::Netease, music::Source::QQ, music::Source::Kuwo, music::Source::Kugou, music::Source::Migu};
-    std::array<std::vector<lx::Engine::Selection>, 5> platform_orders;
+    std::vector<music::Source> platforms;
+    for (auto source : music::kPlatforms) if (music::lx_platform_key(source)) platforms.push_back(source);
+    std::vector<std::vector<lx::Engine::Selection>> platform_orders(platforms.size());
     for (size_t i = 0; i < platforms.size(); ++i) {
         platform_orders[i] = lx::Engine::instance().selection_order(music::lx_platform_key(platforms[i]), g_ui.settings.quality);
-        if (std::any_of(platform_orders[i].begin(), platform_orders[i].end(), [](const auto& item) { return item.availability == 2 || item.availability == 4; })) cached_until = now + 1000;
+        if (std::any_of(platform_orders[i].begin(), platform_orders[i].end(), [](const auto& item) { return item.availability == 2 || item.availability == 4 || item.reliability_cost > 0; })) cached_until = now + 1000;
     }
     for (const auto& info : lx::Engine::instance().script_infos()) {
         LxSourceView v;
@@ -3125,6 +3238,7 @@ const std::vector<LxSourceView>& lx_source_status() {
                 v.error += name + " 最近一次取流失败（不代表整个音源失效）：" + item.second;
             }
         }
+        v.platforms.resize(platforms.size());
         const auto health = checks.find(key);
         for (size_t i = 0; i < platforms.size(); ++i) {
             const auto source = platforms[i];
@@ -3153,7 +3267,9 @@ const std::vector<LxSourceView>& lx_source_status() {
             if (selected != candidates.end()) {
                 if (selected->quality.empty()) status.detail += "\n未提供当前音质或更低音质";
                 if (!selected->quality.empty()) status.detail += " · " + selected->quality;
-                if (selected->latency_ms < 300001) status.detail += " · " + std::to_string(selected->latency_ms) + "ms" + (selected->estimated ? "（估算）" : "");
+                if (selected->latency_ms < 300001) status.detail += " · " + std::to_string(selected->latency_ms) + "ms" + (selected->estimated ? "（估算）" : selected->measured_start ? "（实际启动）" : "（样本）");
+                if (selected->quality_loss) status.detail += " · 降档";
+                if (selected->reliability_cost) status.detail += " · 近期不稳定";
             }
             const auto reason = cooldown_expired ? "之前两个样本失败；冷却已结束，可尝试播放或手动重新检测" : h ? h->reason : std::string();
             if (!reason.empty()) status.detail += "\n" + reason;
@@ -3212,7 +3328,7 @@ const std::vector<LxSourceView>& lx_source_status() {
     }
     std::stable_sort(out.begin(), out.end(), [&](const auto& a, const auto& b) {
         if (!g_ui.settings.source_smart_switch) return a.selection_position < b.selection_position;
-        return std::tie(a.health_rank, a.latency_ms, a.selection_position, a.file) < std::tie(b.health_rank, b.latency_ms, b.selection_position, b.file);
+        return std::tie(a.health_rank, a.selection_position, a.file) < std::tie(b.health_rank, b.selection_position, b.file);
     });
     const auto dir = lx::default_dir();
     for (const auto& f : lx::Engine::instance().failures()) {
@@ -3326,15 +3442,10 @@ void lx_fetch_online_sources() {
             } catch (...) { /* 单条通路失败不影响其余通路。 */ }
         });
         if (g_shutdown.load()) return;
-        if (winner.load() < 0) {
-            post_ui([] {
-                g_lx_fetch_progress.clear();
-                g_lx_fetch_summary = "无法连接音源仓库，已有脚本已保留，请检查网络后重试";
-                toast(g_lx_fetch_summary, 6000);
-            });
-            return;
-        }
+        // 六源合一有独立的发布地址，主仓库不可达时仍可单独获取。
+        const bool mirrors_available = winner.load() >= 0;
         std::atomic<int> preferred{winner.load()};
+        constexpr int total = kCount + 1;
         std::set<std::string> loaded;
         for (const auto& entry : lx::Engine::instance().entries())
             loaded.insert(platform::fs::u8path(entry.second).filename().u8string());
@@ -3380,19 +3491,38 @@ void lx_fetch_online_sources() {
         const auto worker = [&](int) {
             for (;;) {
                 const int file = next.fetch_add(1);
-                if (file >= kCount || g_shutdown.load()) return;
+                if (file >= total || g_shutdown.load()) return;
+                // 首个工作线程处理独立源，复用订阅校验与原子安装，不隐式开启订阅。
+                const bool six = file == 0;
+                const int index = file - 1;
+                const std::string label = six ? "六源合一" : kSlugs[index];
                 bool modified = false, ok = false;
-                try { ok = fetch_one(file, modified); } catch (...) { /* 保留原文件，纳入失败汇总。 */ }
-                const std::string name = std::string("lx_") + kSlugs[file] + ".js";
+                try {
+                    if (six) {
+                        net::CancelScope network([&] {
+                            return g_shutdown.load() || std::chrono::steady_clock::now() >= deadline;
+                        });
+                        const auto outcome = lx::sub::pull_and_install(lx::sub::kSixSourceUrl, false, dir,
+                            lx::Engine::instance(), lx::sub::Store::instance());
+                        ok = outcome.kind != lx::sub::SyncOutcome::Kind::Failed;
+                        modified = outcome.kind != lx::sub::SyncOutcome::Kind::Unchanged;
+                    } else if (mirrors_available) {
+                        ok = fetch_one(index, modified);
+                    }
+                } catch (...) { /* 保留原文件，纳入失败汇总。 */ }
                 std::lock_guard<std::mutex> lock(result_mutex);
                 if (ok) {
                     if (modified) ++changed; else ++unchanged;
-                    if (modified || !loaded.count(name)) refresh.push_back(name);
+                    if (!six) {
+                        const auto name = "lx_" + label + ".js";
+                        if (modified || !loaded.count(name)) refresh.push_back(name);
+                    }
                 } else {
                     ++failed;
-                    if (failed_names.size() < 120) failed_names += (failed_names.empty() ? "" : " ") + std::string(kSlugs[file]);
+                    if (six) failed_names = label + (failed_names.empty() ? "" : " " + failed_names);
+                    else if (failed_names.size() < 120) failed_names += (failed_names.empty() ? "" : " ") + label;
                 }
-                const auto progress = "正在下载音源 " + std::to_string(++completed) + "/" + std::to_string(kCount) +
+                const auto progress = "正在下载音源 " + std::to_string(++completed) + "/" + std::to_string(total) +
                     " · 更新 " + std::to_string(changed) + " · 未变 " + std::to_string(unchanged) + " · 失败 " + std::to_string(failed);
                 post_ui([progress] { g_lx_fetch_progress = progress; });
             }
@@ -3498,7 +3628,14 @@ static void lx_run_subscriptions_batch(bool silent_if_empty, bool startup_mode) 
         if (!startup_mode && !err.empty()) post_ui([err] { toast(err, 6000); });
         return;
     }
-    const auto list = store.list();
+    auto list = store.list();
+    if (startup_mode) {
+        const auto removed = lx::Engine::instance().removed_files();
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& item) {
+            const auto key = lx::Engine::canonical_file_key(item.file);
+            return !item.enabled || std::find(removed.begin(), removed.end(), key) != removed.end();
+        }), list.end());
+    }
     if (list.empty()) {
         if (!silent_if_empty) post_ui([] { toast("暂无已订阅音源，请先通过链接添加订阅"); });
         return;
@@ -4371,6 +4508,8 @@ std::string playback_diagnostics() {
     std::string result = std::string("Aino Player ") + kVersion + "\n";
 #ifdef _WIN32
     result += "系统：Windows\n";
+#elif defined(__ANDROID__)
+    result += "系统：Android\n";
 #else
     result += "系统：Linux\n";
 #endif
@@ -4656,7 +4795,15 @@ void reveal_download(const std::string& uid) {
     std::string path;
     { std::lock_guard<std::mutex> lock(g_dlm); auto it = g_dls.find(uid); if (it != g_dls.end()) path = it->second.path; }
     if (path.empty() || !platform::exists(path)) { toast("下载文件已移动或删除"); return; }
+#ifdef __ANDROID__
+    run_task([path] {
+        std::string error;
+        if (platform::android_export(path, error)) toast("已另存下载文件");
+        else if (!error.empty()) toast(error);
+    });
+#else
     run_task([path] { platform::open_folder(platform::fs::u8path(path).parent_path().u8string()); });
+#endif
 }
 void relocate_download(const std::string& uid) {
     DlItem item;
@@ -4738,7 +4885,13 @@ void reveal_local_track(const music::Track& track) {
     const auto path = track.current().id;
     run_task([path] {
         if (!platform::exists(path)) { toast("音乐文件已移动或删除：" + path, 6000); return; }
+#ifdef __ANDROID__
+        std::string error;
+        if (platform::android_export(path, error)) toast("已另存音乐文件");
+        else if (!error.empty()) toast(error);
+#else
         if (!platform::open_folder(platform::fs::u8path(path).parent_path().u8string())) toast("无法打开音乐文件所在文件夹", 6000);
+#endif
     });
 }
 void recent_play(size_t index) {
@@ -4952,7 +5105,12 @@ void playlist_rename_local() {
 }
 
 void library_export(bool playlist_only, bool overwrite) {
+#ifdef __ANDROID__
+    const auto path = platform::join(g_temp_dir, playlist_only ? "aino-playlist.json" : "aino-backup.json");
+    overwrite = true;
+#else
     const auto path = music::text::trim(g_ui.library_transfer_path);
+#endif
     if (path.empty()) { toast("请先填写导出文件路径（JSON）"); return; }
     std::error_code path_error; const bool same_library = platform::fs::equivalent(platform::fs::u8path(path), platform::fs::u8path(library_path()), path_error);
     if (same_library || platform::fs::u8path(path).lexically_normal() == platform::fs::u8path(library_path()).lexically_normal() || (!overwrite && platform::exists(path))) { toast("请选择一个尚不存在的备份文件，避免覆盖原数据"); return; }
@@ -4982,7 +5140,13 @@ void library_export(bool playlist_only, bool overwrite) {
         } else ok = backup.save(temporary, error, preferences);
         if (ok && !(overwrite ? platform::replace_file(temporary, path) : platform::move_file_no_replace(temporary, path))) { ok = false; error = "备份目标已存在或无法写入，原文件保留"; }
         platform::remove(temporary);
+#ifdef __ANDROID__
+        if (ok) ok = platform::android_export(path, error);
+        platform::remove(path);
+        if (ok || !error.empty()) post_ui([ok, error] { toast(ok ? "已导出备份" : error, 7000); });
+#else
         post_ui([ok, path, error] { toast(ok ? "已导出：" + path : error, 7000); });
+#endif
     });
 }
 static std::shared_ptr<library::Library> g_restore_library;
@@ -5013,6 +5177,11 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
             for (music::Source src : music::kPlatforms) allowed |= 1u << int(src);
             const uint32_t mask = uint32_t(std::clamp(prefs["src_mask"].number, 0.0, double(allowed))) & allowed;
             if (mask) g_ui.src_mask = mask;
+        }
+        const int site = music::discovery_site(prefs["discovery_source"].integer(-1));
+        if (site >= 0 && site != g_ui.disc_site) {
+            g_ui.disc_site = site;
+            disc_refresh(site);
         }
         auto& overlay = g_ui.lyric_overlay;
         number("overlay_font", overlay.font_size, 14, 64); number("overlay_width", overlay.width, 280, 1600);
@@ -5068,7 +5237,14 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
                         std::lock_guard<std::mutex> lk(g_ne.m);
                         g_ne.cookie = g_ui.settings.netease_cookie;
                         g_ne.uid = g_ui.ne_uid;
+#ifdef __ANDROID__
+                        g_ne.logged = false;
+                        g_ne.nickname.clear();
+                        g_ne.playlists.clear();
+                        ++g_ne.playlists_revision;
+#else
                         g_ne.logged = true;
+#endif
                         g_ne.err.clear();
                     }
                     ne_refresh();
@@ -5085,7 +5261,14 @@ static void restore_preferences(const js::Value& prefs, bool settings, bool eq, 
                         std::lock_guard<std::mutex> lk(g_qq.m);
                         g_qq.cookie = g_ui.settings.qq_cookie;
                         g_qq.uin = g_ui.qq_uin;
+#ifdef __ANDROID__
+                        g_qq.logged = false;
+                        g_qq.nickname.clear();
+                        g_qq.playlists.clear();
+                        ++g_qq.playlists_revision;
+#else
                         g_qq.logged = true;
+#endif
                         g_qq.err.clear();
                     }
                     qq_refresh();
@@ -5152,15 +5335,21 @@ static void webdav_apply_subscriptions_worker(const webdav::SyncBundle& remote,
             platform::fs::u8path(entry.second).filename().u8string()));
     }
 
+    const auto removed = lx::Engine::instance().removed_files();
     for (auto& sub : merged) {
         if (g_shutdown.load()) break;
+        if (std::find(removed.begin(), removed.end(), lx::Engine::canonical_file_key(sub.file)) != removed.end()) continue;
+        if (sub.url == lx::sub::kSixSourceUrl && sub_store.bundled_seen() &&
+            std::none_of(local_subs.begin(), local_subs.end(), [&](const auto& item) { return item.url == sub.url; })) continue;
         const std::string full = sub.file.empty() ? std::string() : platform::join(dir, sub.file);
         if (!full.empty() && platform::exists(full)) {
             sub_store.upsert(sub, sub_err);
             const std::string key = lx::Engine::canonical_file_key(sub.file);
             if (!loaded_keys.count(key)) {
-                lx::Engine::instance().load_files(dir, {sub.file});
-                loaded_keys.insert(key);
+                if (lx::Engine::instance().load_files(dir, {sub.file}) > 0) {
+                    ++subs_pulled;
+                    loaded_keys.insert(key);
+                } else ++subs_failed;
             }
             continue;
         }
@@ -5357,7 +5546,11 @@ void webdav_download() {
             if (has_library && epoch == g_library_epoch) {
                 library_edit([merged_lib](library::Library& next) { next = *merged_lib; }, {}, false, "WebDAV 拉取同步");
             }
-            if (subs_pulled > 0) lx_check_sources();
+            if (subs_pulled > 0) {
+                lx_check_sources();
+                if (music::discovery_source(g_ui.disc_site) == music::Source::Qishui && !g_disc_snap.err.empty())
+                    disc_refresh(g_ui.disc_site);
+            }
             toast(status, 7000);
         });
     }, [] { g_webdav_busy.store(false); g_webdav_progress.clear(); });
@@ -5474,7 +5667,11 @@ void webdav_sync(bool quiet) {
             if (has_library && epoch == g_library_epoch) {
                 library_edit([merged_lib](library::Library& next) { next = *merged_lib; }, {}, false, "WebDAV 双向同步");
             }
-            if (subs_pulled > 0) lx_check_sources();
+            if (subs_pulled > 0) {
+                lx_check_sources();
+                if (music::discovery_source(g_ui.disc_site) == music::Source::Qishui && !g_disc_snap.err.empty())
+                    disc_refresh(g_ui.disc_site);
+            }
 
             const auto final_prefs = portable_preferences(cfg.sync_cookies);
             g_webdav_progress = "正在回写合并数据到 WebDAV…";
@@ -5523,6 +5720,9 @@ void webdav_sync(bool quiet) {
 }
 
 void choose_backup(bool save) {
+#ifdef __ANDROID__
+    if (save) { library_export(false, true); return; }
+#endif
     if (g_ui.transfer_choosing) return;
     g_ui.transfer_choosing = true;
     auto* owner = g_host.native_window ? g_host.native_window() : nullptr;
@@ -5985,6 +6185,8 @@ static bool radio_artist_allowed(const music::Track& track) {
     return true;
 }
 static void radio_remember_artist(const music::Track& track) {
+    g_radio.recordings.push_back(track);
+    if (g_radio.recordings.size() > 100) g_radio.recordings.pop_front();
     const auto artists = radio::artist_keys(track);
     g_radio.artist_order.push_back(artists);
     for (const auto &artist : artists)
@@ -5996,6 +6198,42 @@ static void radio_remember_artist(const music::Track& track) {
                 g_radio.recent_artist_counts.erase(found);
         }
         g_radio.artist_order.pop_front();
+    }
+}
+// 在线推荐耗尽时，只从实际收录了种子录音的已保存歌单补歌。
+static void recommend_saved_neighbors(radio::Recommendations& result, const library::Library& library,
+                                      const music::Track& seed, const music::Settings& settings,
+                                      const std::function<bool(const music::Track&)>& exclude) {
+    std::set<std::string> ids;
+    const auto seed_id = radio::identity(seed);
+    size_t scanned = 0;
+    for (const auto& list : library.playlists) {
+        const auto& rows = list.tracks;
+        for (size_t center = 0; center < rows.size(); ++center) {
+            if (++scanned > 20000 || net::cancelled()) return;
+            const auto& item = rows[center];
+            if (item.variants.empty() || (radio::identity(item) != seed_id &&
+                !music::matches_recording(seed, item.current()))) continue;
+            for (int distance = 1; distance <= 8; ++distance) {
+                for (int i : {int(center) + distance, int(center) - distance}) {
+                    if (i < 0 || size_t(i) >= rows.size()) continue;
+                    const auto& track = rows[size_t(i)];
+                    if (track.variants.empty() || track.current().id.empty()) continue;
+                    const auto source = track.current().source;
+                    if (source == music::Source::Local) {
+                        if (platform::file_size(track.current().id) <= 0) continue;
+                    } else if (!music::is_platform(source) ||
+                               (source != seed.current().source && !settings.enable[int(source)])) continue;
+                    if (radio::shares_artist(seed, track) || exclude(track) ||
+                        !ids.insert(radio::identity(track)).second) continue;
+                    result.error.clear();
+                    result.method = "本地同歌单推荐";
+                    result.tracks.push_back(track);
+                    if (result.tracks.size() >= 20) return;
+                }
+            }
+            break;
+        }
     }
 }
 static void refill_radio() {
@@ -6014,13 +6252,23 @@ static void refill_radio() {
     for (int i = 0; i < music::kSourceCount; ++i)
         settings.enable[i] = (g_ui.src_mask >> i) & 1u;
     const bool cross_platform_first = g_radio.empty_batches != 0;
+    auto seen = g_radio.seen;
+    auto recordings = g_radio.recordings;
     g_radio.loading = g_ui.radio_loading = true;
     run_task(
-        [seed, generation, settings, cross_platform_first] {
+        [seed, generation, settings, cross_platform_first, saved = g_library, seen = std::move(seen), recordings = std::move(recordings)] {
             prov::Host::instance().set_credentials(settings.netease_cookie, settings.qq_cookie);
             net::CancelScope cancel(
                 [generation] { return g_shutdown.load() || generation != g_radio_generation.load(); });
-            auto result = radio::recommend(seed, settings, cross_platform_first);
+            const auto exclude = [&](const music::Track& track) {
+                if (seen.count(radio::identity(track))) return true;
+                return std::any_of(recordings.begin(), recordings.end(), [&](const auto& previous) {
+                    return music::matches_recording(previous, track.current());
+                });
+            };
+            auto result = radio::recommend(seed, settings, cross_platform_first, exclude);
+            if (result.tracks.empty() && saved && !net::cancelled())
+                recommend_saved_neighbors(result, *saved, seed, settings, exclude);
             if (net::cancelled())
                 return;
             post_ui([seed, generation, cross_platform_first, result = std::move(result)]() mutable {
@@ -6031,7 +6279,7 @@ static void refill_radio() {
                 if (!result.error.empty()) {
                     g_radio.seeds.push_back(seed);
                     ++g_radio.empty_batches;
-                    g_radio.retry_at = platform::ticks() + 10000;
+                    g_radio.retry_at = platform::ticks() + (g_radio.seeds.size() > 1 ? 1500 : 10000);
                     if (!g_radio.error_shown)
                         toast("漫游电台补歌失败，将稍后重试：" + result.error, 7000);
                     g_radio.error_shown = true;
@@ -6048,12 +6296,17 @@ static void refill_radio() {
                     std::unordered_set<std::string> queued;
                     for (const auto &track : std::as_const(g_as.tracks))
                         queued.insert(radio::identity(track));
+                    std::vector<music::Track> batch;
                     for (auto &track : result.tracks) {
-                        if (track.variants.empty() || !music::is_platform(track.current().source))
-                            continue;
+                        if (track.variants.empty() || (track.current().source != music::Source::Local &&
+                            !music::is_platform(track.current().source))) continue;
                         const auto uid = radio::identity(track);
                         if (g_radio.seen.count(uid) || !queued.insert(uid).second || !radio_artist_allowed(track))
                             continue;
+                        if (std::any_of(batch.begin(), batch.end(), [&](const auto& item) {
+                            return music::matches_recording(item, track.current());
+                        })) continue;
+                        batch.push_back(track);
                         radio_remember(uid);
                         radio_remember_artist(track);
                         g_radio.seeds.push_back(track);
@@ -6174,7 +6427,7 @@ void play_similar(const music::Track& track) {
     queue_mark_dirty();
     if (!retained) start_play_attempt(0, false, PlaybackTrigger::QueueReplace);
     refill_radio();
-    toast("已开启漫游电台，当前歌曲继续播放，后续自动补充相似歌曲", 6000);
+    toast(retained ? "漫游电台已开启，当前歌曲继续播放" : "漫游电台已开启，正在补充相似歌曲", 4500);
 }
 void bilibili_open_parts(const music::Track& track) {
     for (const auto& variant : track.variants) if (variant.source == music::Source::Bilibili) {
@@ -6192,6 +6445,9 @@ void playlist_play(int index) {
         tracks.push_back(g_playlist_view.playlist.tracks[size_t(row)]);
     }
     replace_queue_and_play(std::move(tracks), selected);
+}
+void play_discovery_song(int index) {
+    replace_queue_and_play(g_disc_snap.songs, index);
 }
 void play_search_result(int index) {
     // 点播使用本帧显示的结果，后台新搜索不能把同一索引换成另一首歌。
@@ -6413,15 +6669,89 @@ void library_save_remote(int site, int index) {
     library_fetch(std::move(playlist));
 }
 
+#ifdef __ANDROID__
+void close_mobile_account() {
+    ++g_ui.account_request;
+    g_ui.account_site = -1;
+    g_ui.account_pending = false;
+    g_ui.account_input.clear();
+    g_ui.account_error.clear();
+}
+
+void validate_mobile_account() {
+    const int site = g_ui.account_site;
+    if ((site != 0 && site != 1) || g_ui.account_pending) return;
+    const auto& input = g_ui.account_input;
+    std::string cookie, uid;
+    g_ui.account_error.clear();
+    if (!login::parse_credentials(login_site(site), "{\"cookie\":" + lx::detail::js_quote(input) + "}",
+                                  cookie, uid, g_ui.account_error)) return;
+    const auto ticket = ++g_ui.account_request;
+    g_ui.account_pending = true;
+    const auto failed = [ticket] {
+        if (ticket != g_ui.account_request) return;
+        g_ui.account_pending = false;
+        g_ui.account_error = "未能读取该账号的歌单，请检查网络和登录有效期后重试。";
+    };
+    run_task([ticket, site, cookie, uid] {
+        // Reuse the verified profile and its playlist list. No second fetch is needed.
+        qq::Profile qq_profile;
+        ne::Profile ne_profile;
+        if (site == 1) qq_profile = qq::fetch_profile(cookie, uid, 7000);
+        else ne_profile = ne::fetch_profile(cookie, {}, 7000);
+        if (g_shutdown.load()) return;
+        if (site == 1 ? !qq_profile.ok() : !ne_profile.ok()) {
+            // Profile errors are local descriptions only. Never show a server response body.
+            post_ui([ticket, message = site == 1 ? qq_profile.error : ne_profile.error] {
+                if (ticket != g_ui.account_request) return;
+                g_ui.account_pending = false;
+                g_ui.account_error = message;
+            });
+            return;
+        }
+        post_ui([ticket, site, cookie, qq_data = std::move(qq_profile), ne_data = std::move(ne_profile)]() mutable {
+            if (ticket != g_ui.account_request || g_ui.account_site != site) return;
+            if (site == 1) {
+                std::lock_guard<std::mutex> lock(g_qq.m);
+                g_ui.settings.qq_cookie = g_qq.cookie = cookie;
+                g_ui.qq_uin = g_qq.uin = qq_data.uin;
+                g_qq.nickname = std::move(qq_data.nickname);
+                g_qq.playlists = std::move(qq_data.playlists);
+                ++g_qq.playlists_revision;
+                g_qq.err.clear(); g_qq.loading = false; g_qq.logged = true;
+            } else {
+                std::lock_guard<std::mutex> lock(g_ne.m);
+                g_ui.settings.netease_cookie = g_ne.cookie = cookie;
+                g_ui.ne_uid = g_ne.uid = ne_data.uid;
+                g_ne.nickname = std::move(ne_data.nickname);
+                g_ne.playlists = std::move(ne_data.playlists);
+                ++g_ne.playlists_revision;
+                g_ne.err.clear(); g_ne.loading = false; g_ne.logged = true;
+            }
+            close_mobile_account();
+            g_ui.config_dirty = true;
+            toast(site == 1 ? "已读取 QQ 音乐歌单" : "已读取网易云音乐歌单");
+        });
+    }, failed);
+}
+#endif
 void begin_login(int site) {
-    if (site < 0 || site >= 3) return;
+    if (site < 0 || site >= 2) return;
     if (g_wait_login_site.load() >= 0) { toast("已有登录连接正在进行，请先完成或取消"); return; }
+#ifdef __ANDROID__
+    close_mobile_account();
+    g_ui.account_site = site;
+#else
     g_wait_login_site.store(site);
     login::start(login_site(site));
+#endif
 }
 
 void clear_data(ClearAction action) {
     if (action == ClearAction::Cookies) {
+#ifdef __ANDROID__
+        close_mobile_account();
+#endif
         g_wait_login_site.store(-1);
         login::forget(login::Site::QQ); login::forget(login::Site::NetEase);
         {
@@ -6487,14 +6817,14 @@ void check_updates(bool notify) {
             const auto response = net::execute(request);
 #ifdef _WIN32
             result = updates::parse_release(response, AINO_PLAYER_RELEASE_VERSION, updates::asset_suffix(), platform::windows_installed_player());
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
             const auto channel = platform::package_channel();
             result = updates::parse_release(response, AINO_PLAYER_RELEASE_VERSION,
                 std::string(updates::asset_suffix()).empty() ? "" : platform::package_suffix(channel));
 #else
             result = updates::parse_release(response, AINO_PLAYER_RELEASE_VERSION, updates::asset_suffix());
 #endif
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
             result.package_command = platform::package_update_command(channel);
             if (!result.package_command.empty()) {
                 result.installer = false;
@@ -6526,7 +6856,7 @@ void open_update(bool download) {
     if (download && !g_update.view.package_command.empty()) {
         toast("请在终端执行：" + g_update.view.package_command, 10000); return;
     }
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
     if (download && g_update.view.installer) {
         if (g_update.view.status != UpdateStatus::Available) return;
 #ifdef __linux__
@@ -6662,6 +6992,15 @@ ViewModel view_model() {
         g_login_view, g_lyric_view, g_paths, g_update.view, g_playlist_view, g_sync_site.load(), g_sync_index.load(), g_toast_until.load(), g_library, g_library_revision, favorites};
 }
 bool initialize(bool smoke_test) {
+#ifdef __ANDROID__
+    // A fresh Activity can be created in the same process after shutdown joined all workers.
+    if (g_shutdown.exchange(false)) {
+        background::accepting = true;
+        background::work_queue.closing = false;
+        g_folder_cancel.store(false);
+        g_lyric_cancel.store(false);
+    }
+#endif
     net::shutdown_signal = &g_shutdown;
     if (!smoke_test) config::load(g_ui);
     if (!smoke_test) {
@@ -6697,7 +7036,11 @@ void start(HostCallbacks host) {
             std::lock_guard<std::mutex> lk(g_qq.m);
             g_qq.cookie = g_ui.settings.qq_cookie;
             g_qq.uin = g_ui.qq_uin;
+#ifdef __ANDROID__
+            g_qq.logged = false;
+#else
             g_qq.logged = true;
+#endif
         }
         qq_refresh();
     }
@@ -6706,7 +7049,11 @@ void start(HostCallbacks host) {
             std::lock_guard<std::mutex> lk(g_ne.m);
             g_ne.cookie = g_ui.settings.netease_cookie;
             g_ne.uid = g_ui.ne_uid;
+#ifdef __ANDROID__
+            g_ne.logged = false;
+#else
             g_ne.logged = true;
+#endif
         }
         ne_refresh();
     }
@@ -6747,12 +7094,8 @@ void start(HostCallbacks host) {
             if (busy && g_win) g_win->wake();
             // 歌词滚动保留高帧率；普通进度刷新按实际需要降频。
             const int fps = g_fps_hint.load();
-            // 目标周期减去本帧已经花掉的时间：不然 30fps 实际只有 1000/(33+14) ≈ 21fps
-            const int spent = g_frame_ms_x10.load() / 10;
-            int wait = 250;
-            if (fps > 0) wait = 1000 / fps - spent;
-            else if (busy) wait = 90;
-            if (wait < 2) wait = 2;
+            // 刷新泵和绘制在不同线程，慢帧不应让后台线程反而更频繁地唤醒窗口。
+            const int wait = fps > 0 ? 1000 / fps : busy ? 90 : 250;
             platform::sleep_ms(wait);
         }
     });
@@ -7158,6 +7501,11 @@ void bootstrap(bool initial_search, bool smoke_test) {
             if (lx::Engine::instance().load_dir(dir) < 0) throw std::runtime_error(lx::Engine::instance().preferences_error());
             auto& sub_store = lx::sub::Store::instance();
             sub_store.load();
+#ifdef AINO_BUNDLED_LX
+            std::string bundled_error;
+            if (!g_shutdown.load() && !lx::sub::install_bundled(dir, lx::Engine::instance(), sub_store, bundled_error))
+                post_ui([bundled_error] { toast("内置六源合一加载失败：" + bundled_error, 7000); });
+#endif
             if (!g_shutdown.load() && sub_store.auto_update_on_start()) {
                 lx_run_subscriptions_batch(true, true);
             }
@@ -7197,7 +7545,7 @@ void finish_frame(float frame_ms) {
             const double now_s = double(platform::ticks()) / 1000.0;
             if (now_s - g_ui.last_save_s > 2.0) {
                 g_ui.last_save_s = now_s;
-                if (g_ui.config_dirty) save_config();
+                if (g_ui.config_dirty) schedule_config_save();
                 if (g_ui.webdav_dirty) {
                     g_ui.webdav_dirty = false;
                     const auto cfg = g_ui.webdav;
@@ -7220,7 +7568,6 @@ void finish_frame(float frame_ms) {
         }
 
         g_ui.frame_ms = g_ui.frame_ms * 0.9f + frame_ms * 0.1f;
-        g_frame_ms_x10.store(int(g_ui.frame_ms * 10.0f));
 }
 int background_tick_interval_ms() {
     const auto ps = g_snapshot.ps;
@@ -7231,6 +7578,9 @@ int background_tick_interval_ms() {
     return 0;
 }
 void shutdown(bool smoke_test) {
+#ifdef __ANDROID__
+    close_mobile_account();
+#endif
     { std::lock_guard<std::mutex> lock(g_queue_writer_mutex); g_shutdown.store(true); }
     g_queue_writer_changed.notify_all();
     g_folder_cancel.store(true); g_lyric_cancel.store(true);
@@ -7314,19 +7664,38 @@ void library_remove(size_t index) {
         rows.erase(std::remove_if(rows.begin() + 1, rows.end(), [&](const auto& p) { return p.key == key; }), rows.end());
     }, [] { toast("已从本机移除歌单", 10000); }, false, "移除歌单");
 }
-void library_choose_folder() {
+void library_choose_folder(bool import_now) {
     if (g_folder_selecting || g_shutdown.load()) return;
     g_folder_selecting = true;
     g_folder_cancel.store(false);
     void* owner = g_host.native_window ? g_host.native_window() : nullptr;
     const auto epoch = g_library_epoch;
-    run_task([owner, epoch] {
+    const auto target = !import_now && g_playlist_view.open && g_ui.playlist_manage
+        ? g_playlist_view.playlist.key : std::string();
+    run_task([owner, epoch, import_now, target, recursive = g_ui.scan_recursive] {
         std::string error;
+#ifdef __ANDROID__
+        const auto folder = platform::choose_music_folder(owner, g_folder_cancel, error, true, recursive ? 1 : 0);
+#else
+        (void)recursive;
         const auto folder = platform::choose_music_folder(owner, g_folder_cancel, error);
-        post_ui([folder, error, epoch] {
+#endif
+        post_ui([folder, error, epoch, recursive, import_now, target] {
             g_folder_selecting = false;
             if (epoch != g_library_epoch) return;
-            if (!folder.empty()) g_ui.local_folder = folder;
+            if (!folder.empty()) {
+                g_ui.local_folder = folder;
+#ifdef __ANDROID__
+                if (import_now) {
+                    g_ui.library_add_mode = -1;
+                    library_import_folder(folder, recursive);
+                } else if (!target.empty() && g_playlist_view.open && g_playlist_view.playlist.key == target) {
+                    library_relocate();
+                }
+#else
+                (void)recursive;
+#endif
+            }
             if (!error.empty()) toast(error, 6000);
         });
     }, [] { g_folder_selecting = false; });
